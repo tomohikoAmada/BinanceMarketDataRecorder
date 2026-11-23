@@ -1,4 +1,0 @@
-/Users/amada/Documents/Development/Crypto/BinanceMarketDataRecorder/prototype/build/m7-test/CMakeFiles/sbmdr-c0.dir
-/Users/amada/Documents/Development/Crypto/BinanceMarketDataRecorder/prototype/build/m7-test/CMakeFiles/test.dir
-/Users/amada/Documents/Development/Crypto/BinanceMarketDataRecorder/prototype/build/m7-test/CMakeFiles/edit_cache.dir
-/Users/amada/Documents/Development/Crypto/BinanceMarketDataRecorder/prototype/build/m7-test/CMakeFiles/rebuild_cache.dir
