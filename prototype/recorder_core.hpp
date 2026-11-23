@@ -44,8 +44,10 @@ void parse_configured_ws(Message& message, std::string_view wire, simdjson::dom:
     if (separator == std::string_view::npos) { malformed(); return; }
     std::string routed_symbol(stream.substr(0, separator));
     std::transform(routed_symbol.begin(), routed_symbol.end(), routed_symbol.begin(), [](unsigned char c) { return std::toupper(c); });
-    if (std::find(config.symbols.begin(), config.symbols.end(), routed_symbol) == config.symbols.end())
-        throw std::runtime_error("WS returned symbol outside whitelist");
+    if (std::find(config.symbols.begin(), config.symbols.end(), routed_symbol) == config.symbols.end()) {
+        malformed();
+        return;
+    }
     message.symbol = routed_symbol;
     const auto kind = stream.substr(separator + 1);
     message.stream = kind == "depth@100ms" ? "diff_depth" : kind == "bookTicker" ? "book_ticker" : kind == "aggTrade" ? "agg_trade" : kind == "markPrice@1s" ? "mark_price" : kind == "forceOrder" ? "liquidation" : "unknown";

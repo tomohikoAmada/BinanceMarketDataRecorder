@@ -193,6 +193,14 @@ struct Message {
     std::uint64_t snapshot_epoch = 0;
 };
 
+inline void push_unique_flag(Json& flags, std::string_view name) {
+    for (const auto& existing : flags) {
+        if (existing.is_string() && existing.get_ref<const std::string&>() == name)
+            return;
+    }
+    flags.push_back(name);
+}
+
 #include "recorder_core.hpp"
 
 std::string base64(const Bytes& body) {
@@ -546,11 +554,18 @@ class Handoff {
         const auto available = [&] {
             return closed_ || (pending_.size() < records_ && bytes_ + size <= byte_limit_);
         };
-        if (bounded) {
-            if (!ready_.wait_for(lock, milliseconds(250), available))
-                throw IngressOverload(message);
-        } else {
-            ready_.wait(lock, available);
+        if (!available()) {
+            ++waiting_producers_;
+            struct WaitGuard {
+                std::size_t& count;
+                ~WaitGuard() { --count; }
+            } guard{waiting_producers_};
+            if (bounded) {
+                if (!ready_.wait_for(lock, milliseconds(250), available))
+                    throw IngressOverload(message);
+            } else {
+                ready_.wait(lock, available);
+            }
         }
         if (closed_)
             throw std::runtime_error("storage handoff closed");
@@ -567,6 +582,8 @@ class Handoff {
         enqueue(std::move(message), size);
         return PushResult::accepted;
     }
+
+    bool has_drops() const noexcept { return has_drops_.load(std::memory_order_acquire); }
 
     std::pair<std::size_t, std::size_t> snapshot() {
         std::lock_guard lock(mutex_);
@@ -596,6 +613,7 @@ class Handoff {
         state.last_utc = utc;
         state.last_mono = mono;
         ++state.count;
+        has_drops_.store(true, std::memory_order_release);
         if (rest)
             dropped_rest.fetch_add(1, std::memory_order_relaxed);
         else
@@ -603,6 +621,8 @@ class Handoff {
     }
 
     std::optional<DropSnapshot> peek_drop(const std::string& key) {
+        if (!has_drops_.load(std::memory_order_acquire))
+            return std::nullopt;
         std::lock_guard lock(mutex_);
         const auto found = drops_.find(key);
         if (found == drops_.end() || !found->second.count)
@@ -619,6 +639,7 @@ class Handoff {
             drops_.erase(found);
         else
             found->second.count -= count;
+        has_drops_.store(!drops_.empty(), std::memory_order_release);
     }
 
     std::vector<DropSnapshot> take_all_drops() {
@@ -633,6 +654,7 @@ class Handoff {
             }
         }
         drops_.clear();
+        has_drops_.store(false, std::memory_order_release);
         return result;
     }
 
@@ -644,7 +666,8 @@ class Handoff {
         bytes_ -= billing(pending_.front());
         message = std::move(pending_.front());
         pending_.pop_front();
-        ready_.notify_all();
+        if (waiting_producers_ > 0)
+            ready_.notify_all();
         return true;
     }
 
@@ -664,7 +687,8 @@ class Handoff {
             if (batch_bytes >= batch_limit)
                 break;
         }
-        ready_.notify_all();
+        if (waiting_producers_ > 0)
+            ready_.notify_all();
         return !closed_ || !batch.empty();
     }
 
@@ -687,11 +711,13 @@ class Handoff {
 #ifdef SBMDR_DIAGNOSTICS
         message.enqueued = ns<steady_clock>();
 #endif
+        const bool was_empty = pending_.empty();
         bytes_ += size;
         pending_.push_back(std::move(message));
         peak_bytes = std::max(peak_bytes, bytes_);
         peak_records = std::max(peak_records, pending_.size());
-        ready_.notify_all();
+        if (was_empty)
+            ready_.notify_one();
     }
 
     std::mutex mutex_;
@@ -699,6 +725,8 @@ class Handoff {
     std::deque<Message> pending_;
     std::map<std::string, DropSnapshot> drops_;
     std::size_t records_, byte_limit_, bytes_ = 0;
+    std::size_t waiting_producers_ = 0;
+    std::atomic<bool> has_drops_{false};
     bool closed_ = false;
 };
 
@@ -772,6 +800,17 @@ void verify_partition_layout() {
                     " count=" + std::to_string(count));
             }
             sqlite3_finalize(stmt);
+            // Verify C1: PRIMARY KEY / UNIQUE constraints were preserved on copied table.
+            const auto upsert =
+                "INSERT INTO storage_targets(storage_id,volume_uuid,volume_name,filesystem_type,"
+                "relative_path,marker_nonce,registered_at_utc_ns) "
+                "VALUES('target-1','volume-1','data','apfs','slot','nonce',2) "
+                "ON CONFLICT(storage_id) DO UPDATE SET registered_at_utc_ns=excluded.registered_at_utc_ns";
+            if (sqlite3_exec(db, upsert, nullptr, nullptr, nullptr) != SQLITE_OK) {
+                const std::string err = sqlite3_errmsg(db);
+                sqlite3_close(db);
+                throw std::runtime_error("partition check: C1 ON CONFLICT failed: " + err);
+            }
             sqlite3_close(db);
         }
         storage.finish();
@@ -1020,15 +1059,89 @@ void verify_partition_layout() {
                 c1.append(m1);
                 c1.append(m2);
                 c1.seal_all("size");
+                sqlite3* db = nullptr;
+                if (sqlite3_open((cross_day_container / "partitions" / pid_day1 / "state/catalog.sqlite").c_str(), &db) != SQLITE_OK)
+                    throw std::runtime_error("cross-day check: catalog open failed");
+                const auto create =
+                    "CREATE TABLE IF NOT EXISTS storage_targets("
+                    "storage_id TEXT PRIMARY KEY, volume_uuid TEXT NOT NULL, volume_name TEXT,"
+                    "filesystem_type TEXT, relative_path TEXT NOT NULL, marker_nonce TEXT NOT NULL,"
+                    "registered_at_utc_ns INTEGER NOT NULL, UNIQUE(volume_uuid, relative_path))";
+                const auto insert =
+                    "INSERT INTO storage_targets VALUES('target-cross','vol-x','data','apfs','slot','nonce',1)";
+                if (sqlite3_exec(db, create, nullptr, nullptr, nullptr) != SQLITE_OK ||
+                    sqlite3_exec(db, insert, nullptr, nullptr, nullptr) != SQLITE_OK)
+                    throw std::runtime_error("cross-day check: seed target failed");
+                sqlite3_close(db);
             }
             {
                 std::atomic<std::int64_t> fake_utc{day2_t1};
                 RecorderStorage c2(cross_day_container, "c2", milliseconds(900000),
                                    200ULL, milliseconds(900), nullptr, false, true,
                                    [&] { return fake_utc.load(std::memory_order_relaxed); });
-                if (partition_layout::read_current(cross_day_container) == pid_day1)
+                const auto pid_day2 = partition_layout::read_current(cross_day_container);
+                if (pid_day2 == pid_day1)
                     throw std::runtime_error("restart check: cross-day did not create new partition");
+                sqlite3* db = nullptr;
+                if (sqlite3_open((cross_day_container / "partitions" / pid_day2 / "state/catalog.sqlite").c_str(), &db) != SQLITE_OK)
+                    throw std::runtime_error("cross-day check: open day2 catalog failed");
+                const auto upsert =
+                    "INSERT INTO storage_targets(storage_id,volume_uuid,volume_name,filesystem_type,"
+                    "relative_path,marker_nonce,registered_at_utc_ns) "
+                    "VALUES('target-cross','vol-x','data','apfs','slot','nonce',2) "
+                    "ON CONFLICT(storage_id) DO UPDATE SET registered_at_utc_ns=excluded.registered_at_utc_ns";
+                if (sqlite3_exec(db, upsert, nullptr, nullptr, nullptr) != SQLITE_OK) {
+                    const std::string err = sqlite3_errmsg(db);
+                    sqlite3_close(db);
+                    throw std::runtime_error("cross-day check: C1 carry-forward ON CONFLICT failed: " + err);
+                }
+                sqlite3_close(db);
                 c2.finish();
+            }
+            // Verify C2: unrecovered active file refuses silent cross-day close.
+            const auto dirty_container = fs::temp_directory_path() /
+                                         ("sbmdr-dirty-cross-" + uuid_text(uuid_bytes()));
+            fs::create_directories(dirty_container / "state");
+            fs::create_directories(dirty_container / "partitions");
+            try {
+                std::string dirty_pid;
+                {
+                    std::atomic<std::int64_t> fake_utc{day1_t1};
+                    RecorderStorage d1(dirty_container, "d1", milliseconds(900000),
+                                       16ULL * 1024 * 1024, milliseconds(900), nullptr, false, true,
+                                       [&] { return fake_utc.load(std::memory_order_relaxed); });
+                    dirty_pid = partition_layout::read_current(dirty_container);
+                    std::ofstream(dirty_container / "partitions" / dirty_pid / "data/active/leftover.bmdr.partial") << "partial";
+                    // Intentionally exit without closing/sealing (drop active leftover)
+                }
+                bool threw = false;
+                try {
+                    std::atomic<std::int64_t> fake_utc{day2_t1};
+                    RecorderStorage d2(dirty_container, "d2", milliseconds(900000),
+                                       16ULL * 1024 * 1024, milliseconds(900), nullptr, false, true,
+                                       [&] { return fake_utc.load(std::memory_order_relaxed); });
+                } catch (const std::runtime_error&) {
+                    threw = true;
+                }
+                if (!threw ||
+                    partition_layout::read_json(dirty_container / "partitions" / dirty_pid / "partition.json")
+                            .value("state", std::string{}) != "open")
+                    throw std::runtime_error("C2 check: cross-day startup silently closed partition with active file");
+            } catch (...) {
+                fs::remove_all(dirty_container);
+                throw;
+            }
+            fs::remove_all(dirty_container);
+            // Verify C4.3: out-of-whitelist symbol parses to __GLOBAL__/ws_malformed without throwing.
+            {
+                CaptureConfig cfg{{"BTCUSDT"}};
+                Message ws_msg;
+                simdjson::dom::parser parser;
+                parse_configured_ws(ws_msg, R"({"stream":"ethusdt@aggTrade","data":{"e":"aggTrade","E":1,"s":"ETHUSDT","a":1,"p":"1","q":"1","T":1,"m":false}})",
+                                    parser, cfg, false);
+                if (ws_msg.symbol != "__GLOBAL__" || ws_msg.stream != "ws_malformed" ||
+                    ws_msg.flags != Json::array({"malformed"}))
+                    throw std::runtime_error("C4.3 check: unexpected malformed routing");
             }
             const auto meta = partition_layout::read_json(
                 cross_day_container / "partitions" / pid_day1 / "partition.json");
@@ -1112,14 +1225,19 @@ void read_ws(Stream& ws, asio::io_context& io, std::size_t count, Handoff& queue
         simdjson::dom::array bids, asks;
         if (config) {
             parse_configured_ws(message, wire, parser, *config, usdm);
-            if (message.stream == "diff_depth" && message.flags.empty()) {
-                const auto f = message.sequence.at("U").get<std::uint64_t>();
-                const auto l = message.sequence.at("u").get<std::uint64_t>();
-                auto found = previous_by_symbol.find(message.symbol);
-                if (found != previous_by_symbol.end() &&
-                    (usdm ? message.sequence.at("pu").get<std::uint64_t>() != found->second : f > found->second + 1))
-                    message.flags.push_back("sequence_gap");
-                previous_by_symbol[message.symbol] = l;
+            if (message.stream == "diff_depth") {
+                if (message.flags.empty()) {
+                    const auto f = message.sequence.at("U").get<std::uint64_t>();
+                    const auto l = message.sequence.at("u").get<std::uint64_t>();
+                    auto found = previous_by_symbol.find(message.symbol);
+                    if (found != previous_by_symbol.end() &&
+                        (usdm ? message.sequence.at("pu").get<std::uint64_t>() != found->second : f > found->second + 1))
+                        push_unique_flag(message.flags, "sequence_gap");
+                    previous_by_symbol[message.symbol] =
+                        found != previous_by_symbol.end() ? std::max(found->second, l) : l;
+                } else {
+                    previous_by_symbol.erase(message.symbol);
+                }
             }
         } else {
         if (parser.parse(wire.data(), wire.size()).get(root) || root["stream"].get(stream) ||
@@ -1168,7 +1286,7 @@ void read_ws(Stream& ws, asio::io_context& io, std::size_t count, Handoff& queue
         }
         message.generation = generation;
         if (generation && (config ? seen_streams.insert(message.symbol + "/" + message.stream).second : i == 0))
-            message.flags.push_back("sequence_gap");
+            push_unique_flag(message.flags, "sequence_gap");
         if (!config) {
             queue.push(std::move(message), stop.stop_possible());
             if (accepted)
@@ -1182,8 +1300,8 @@ void read_ws(Stream& ws, asio::io_context& io, std::size_t count, Handoff& queue
             message.market + "/" + message.symbol + "/" + message.stream;
         const auto pending = queue.peek_drop(drop_key);
         if (pending) {
-            message.flags.push_back("sequence_gap");
-            message.flags.push_back("ingress_drop");
+            push_unique_flag(message.flags, "sequence_gap");
+            push_unique_flag(message.flags, "ingress_drop");
             message.sequence["ingressDropped"] = pending->count;
             message.sequence["ingressDropFirstUtcNs"] = pending->first_utc;
             message.sequence["ingressDropLastUtcNs"] = pending->last_utc;
@@ -1387,6 +1505,7 @@ RestResult receive_rest(CURLM* multi, const std::string& port, Handoff& queue,
 
     Message message;
     message.rest = true;
+    message.stream = "rest_observations";
     message.market = usdm ? "um_perpetual" : "spot";
     message.snapshot_epoch = snapshot_epoch;
     message.symbol_scoped = source ? source->parameters.contains("symbol") : ca.has_value();
@@ -1400,6 +1519,8 @@ RestResult receive_rest(CURLM* multi, const std::string& port, Handoff& queue,
     }
     if (message.symbol_scoped)
         message.symbol = message.parameters.at("symbol").get<std::string>();
+    else
+        message.symbol = "__GLOBAL__";
     if (usdm && !message.symbol_scoped)
         message.market = "um_shared";
     HttpBody response;

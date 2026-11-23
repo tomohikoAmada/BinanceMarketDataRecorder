@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -22,7 +23,7 @@ from partition_roots import (  # noqa: E402
     reader_lock,
 )
 
-TERMINAL_ARCHIVE_STATES = {"LOCAL_DELETED", "LOCAL_DELETE_PENDING"}
+TERMINAL_ARCHIVE_STATES = {"LOCAL_DELETED"}
 UNARCHIVED_CHUNK_STATES = {
     "ACTIVE",
     "RECOVERED",
@@ -186,7 +187,7 @@ def _preflight_cold_root(
     if cold_root.exists() and not cold_root.is_dir():
         raise ValueError(f"cold_root is not a directory: {cold_root}")
     parts = cold_root.parts
-    if len(parts) >= 3 and parts[0] == "/" and parts[1] in {"mnt", "media", "Volumes"}:
+    if len(parts) >= 3 and parts[0] == "/" and parts[1] in {"mnt", "media", "Volumes", "srv"}:
         mount_root = Path("/", parts[1], parts[2])
         if not mount_root.is_dir() or not os.path.ismount(mount_root):
             raise ValueError(f"cold_root mount is unavailable: {mount_root}")
@@ -273,8 +274,14 @@ def _copy_and_verify(source: Path, destination: Path) -> None:
     temporary = destination.with_name(destination.name + ".partial")
     if temporary.exists():
         shutil.rmtree(temporary)
-    with sqlite3.connect(source / "state/catalog.sqlite", timeout=30) as db:
-        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    with contextlib.closing(
+        sqlite3.connect(source / "state/catalog.sqlite", timeout=30)
+    ) as db:
+        row = db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        if row is None or int(row[0]) != 0:
+            raise RuntimeError(
+                f"wal_checkpoint(TRUNCATE) busy for {source}: {row!r}"
+            )
     shutil.copytree(source, temporary, symlinks=False)
     _verify_copied_root(source, temporary)
     _fsync_tree(temporary)

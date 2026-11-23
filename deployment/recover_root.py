@@ -10,6 +10,13 @@ import sys
 from pathlib import Path
 
 
+PROTOTYPE = Path(__file__).resolve().parent.parent / "prototype"
+if str(PROTOTYPE) not in sys.path:
+    sys.path.insert(0, str(PROTOTYPE))
+
+from partition_roots import reader_lock  # noqa: E402
+
+
 def partition_roots(root: Path) -> list[Path]:
     """Return the roots that must be recovered before starting the recorder.
 
@@ -28,7 +35,11 @@ def partition_roots(root: Path) -> list[Path]:
         current = current_path.read_text(encoding="utf-8").strip()
     selected: list[Path] = []
     for candidate in sorted(partitions.iterdir()):
-        if not candidate.is_dir():
+        if (
+            not candidate.is_dir()
+            or candidate.name.startswith(".")
+            or candidate.name.endswith(".partial")
+        ):
             continue
         state = ""
         metadata = candidate / "partition.json"
@@ -60,16 +71,17 @@ def main() -> int:
                 raise RuntimeError(
                     f"recorder container is active: {args.root}"
                 ) from error
-            for root in partition_roots(args.root):
-                command = [
-                    sys.executable,
-                    str(recover),
-                    str(root),
-                    "--no-lock",
-                ]
-                if args.quiet:
-                    command.append("--quiet")
-                subprocess.run(command, check=True)
+            with reader_lock(args.root, exclusive=True, blocking=True):
+                for root in partition_roots(args.root):
+                    command = [
+                        sys.executable,
+                        str(recover),
+                        str(root),
+                        "--no-lock",
+                    ]
+                    if args.quiet:
+                        command.append("--quiet")
+                    subprocess.run(command, check=True)
         return 0
     for root in partition_roots(args.root):
         command = [sys.executable, str(recover), str(root)]

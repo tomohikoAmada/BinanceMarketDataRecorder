@@ -90,11 +90,10 @@ def partition_roots(container: Path, *, cold_root: Path | None = None) -> list[P
             or path.name.endswith(".partial")
         ):
             continue
-        partition_id = path.name
-        if (path / "partition.json").is_file():
-            metadata = partition_metadata(path)
-            if isinstance(metadata.get("partition_id"), str):
-                partition_id = metadata["partition_id"]
+        if not (path / "partition.json").is_file():
+            continue
+        metadata = partition_metadata(path)
+        partition_id = metadata.get("partition_id") if isinstance(metadata.get("partition_id"), str) else path.name
         by_id[partition_id] = path
     for partition_id, path in cold_by_id.items():
         by_id[partition_id] = path
@@ -153,10 +152,14 @@ def resolve_roots(
             raise ValueError(f"partition {partition_id} is unavailable")
         selected[partition_id] = physical
     if current and current not in selected:
+        cold = cold_by_id.get(current)
         hot = market_root / "partitions" / current
-        if not hot.is_dir():
+        cand = cold if (cold is not None and cold.is_dir()) else (hot if hot.is_dir() else None)
+        if cand is None:
             raise ValueError(f"CURRENT partition {current} is unavailable")
-        selected[current] = hot
+        cmeta = partition_metadata(cand)
+        if cmeta.get("state") == "open" or _intersects(cmeta, start_ns, end_ns):
+            selected[current] = cand
     return [selected[key] for key in sorted(selected)]
 
 

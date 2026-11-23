@@ -157,8 +157,7 @@ func (c *Client) ExecuteCapability(ctx context.Context, capEntry Capability, par
 	}
 	if capEntry.TTLSeconds > 0 {
 		if encoded, mErr := json.Marshal(res); mErr == nil {
-			_ = os.MkdirAll(filepath.Dir(cacheFile), 0o755)
-			_ = os.WriteFile(cacheFile, encoded, 0o644)
+			_ = writeFileAtomic(cacheFile, encoded, 0o644)
 		}
 	}
 	return res, nil
@@ -713,7 +712,6 @@ func (c *Client) fetchVisionZip(ctx context.Context, m Market, dataset, symbol, 
 		return nil, err
 	}
 
-	_ = os.MkdirAll(filepath.Dir(ptrPath), 0o755)
 	if encoded, mErr := json.Marshal(visionLatestPointer{
 		SHA256:    res.Receipt.SHA256,
 		ZipPath:   res.LocalPath,
@@ -721,7 +719,7 @@ func (c *Client) fetchVisionZip(ctx context.Context, m Market, dataset, symbol, 
 		ZipURL:    zipURL,
 		UpdatedAt: time.Now().UTC().Format(time.RFC3339Nano),
 	}); mErr == nil {
-		_ = os.WriteFile(ptrPath, encoded, 0o644)
+		_ = writeFileAtomic(ptrPath, encoded, 0o644)
 	}
 
 	return &VisionArchiveResult{
@@ -836,4 +834,38 @@ func normalizeVisionTimestampToNS(raw string) (string, int64, error) {
 	}
 	ns := v * 1_000_000
 	return strconv.FormatInt(ns, 10), v, nil
+}
+
+func writeFileAtomic(dest string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(dest)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(dest)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, dest); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }

@@ -7,6 +7,10 @@ After=local-fs.target
 Type=oneshot
 User=bmdr
 Group=bmdr
+Nice=15
+IOSchedulingClass=idle
+OOMScoreAdjust=500
+MemoryHigh=512M
 Environment=PYTHONPATH=/opt/sbmdr/current/python/src
 ExecStart=/opt/sbmdr/current/venv/bin/python /opt/sbmdr/current/deployment/archive_tick.py
 TimeoutStartSec=600

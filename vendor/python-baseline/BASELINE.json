@@ -8,8 +8,9 @@
     "pyproject.toml",
     "requirements"
   ],
-  "tree_sha256": "cd615fc1906589ad4e9de31fa64722819397eb2469b36956018fd586a8143e2c",
+  "tree_sha256": "96301dd668871e450e557d1d80948b99b1a93fe079737fe70f7ae2da7d7dd838",
   "patches": [
-    "C4-D 2026-11-10: archive drain/manager de-overdefense and fast verify read path"
+    "C4-D 2026-11-10: archive drain/manager de-overdefense and fast verify read path",
+    "M6-P21 2026-11-18: lazy import normalize module in __init__.py"
   ]
 }

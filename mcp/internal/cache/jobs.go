@@ -218,10 +218,20 @@ func (jc *JobCoordinator) runWorker(ctx context.Context, job *PrefetchJob, done 
 		close(done)
 	}()
 
+	lastFlush := time.Now()
+	dirtyCount := 0
+	flushJob := func(force bool) {
+		if force || dirtyCount >= 25 || time.Since(lastFlush) >= 250*time.Millisecond {
+			_ = jc.SaveJob(job)
+			dirtyCount = 0
+			lastFlush = time.Now()
+		}
+	}
+
 	for i := range job.Items {
 		if ctx.Err() != nil {
 			job.State = "cancelled"
-			_ = jc.SaveJob(job)
+			flushJob(true)
 			return
 		}
 		item := &job.Items[i]
@@ -239,7 +249,8 @@ func (jc *JobCoordinator) runWorker(ctx context.Context, job *PrefetchJob, done 
 				}
 				item.Completed = true
 				item.Error = ""
-				_ = jc.SaveJob(job)
+				dirtyCount++
+				flushJob(false)
 				continue
 			}
 		}
@@ -254,13 +265,13 @@ func (jc *JobCoordinator) runWorker(ctx context.Context, job *PrefetchJob, done 
 		if err != nil {
 			if ctx.Err() != nil {
 				job.State = "cancelled"
-				_ = jc.SaveJob(job)
+				flushJob(true)
 				return
 			}
 			item.Error = err.Error()
 			job.State = "failed"
 			job.LastError = err.Error()
-			_ = jc.SaveJob(job)
+			flushJob(true)
 			return
 		}
 		if item.PostWriteRelPath != "" && len(item.PostWriteContent) > 0 {
@@ -271,11 +282,12 @@ func (jc *JobCoordinator) runWorker(ctx context.Context, job *PrefetchJob, done 
 		}
 		item.Completed = true
 		item.Error = ""
-		_ = jc.SaveJob(job)
+		dirtyCount++
+		flushJob(false)
 	}
 	job.State = "completed"
 	job.LastError = ""
-	_ = jc.SaveJob(job)
+	flushJob(true)
 }
 
 func recomputeCounts(job *PrefetchJob) {

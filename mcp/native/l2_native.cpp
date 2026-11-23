@@ -26,6 +26,7 @@ constexpr int kErrArg = -1;
 constexpr int kErrWire = -2;
 constexpr int kErrDecimal = -3;
 constexpr int kErrState = -4;
+constexpr int kErrInternal = -5;
 
 struct BookHandle final {
     BookHandle(p::NumericSpec spec, bool spot)
@@ -101,7 +102,9 @@ int parse_levels_array(element arr_elem, p::NumericSpec spec, const char* contex
                       std::string(px_text) + "' at price_scale=" +
                       std::to_string(spec.price_scale.value()) + " (" +
                       decimal_error_name(err->code) + ")");
-            return kErrDecimal;
+            const bool is_spec_err = (err->code == p::DecimalErrorCode::InexactScale ||
+                                      err->code == p::DecimalErrorCode::Overflow);
+            return is_spec_err ? kErrDecimal : kErrWire;
         }
         const auto qty_res = p::parse_quantity(qty_text, spec.quantity_scale);
         if (const auto* err = std::get_if<p::DecimalError>(&qty_res)) {
@@ -109,7 +112,9 @@ int parse_levels_array(element arr_elem, p::NumericSpec spec, const char* contex
                       std::string(qty_text) + "' at quantity_scale=" +
                       std::to_string(spec.quantity_scale.value()) + " (" +
                       decimal_error_name(err->code) + ")");
-            return kErrDecimal;
+            const bool is_spec_err = (err->code == p::DecimalErrorCode::InexactScale ||
+                                      err->code == p::DecimalErrorCode::Overflow);
+            return is_spec_err ? kErrDecimal : kErrWire;
         }
         accept(std::get<p::ParsedDecimal<p::PriceUnits>>(px_res).value,
                std::get<p::ParsedDecimal<p::QuantityUnits>>(qty_res).value);
@@ -191,6 +196,7 @@ int bmcp_book_install_baseline_json(void* raw_handle, const char* json_bytes,
         set_error("null handle or baseline payload");
         return kErrArg;
     }
+    bool mutating_book = false;
     try {
         element root;
         if (h->parser.parse(json_bytes, size).get(root) != simdjson::SUCCESS || !root.is_object()) {
@@ -226,14 +232,21 @@ int bmcp_book_install_baseline_json(void* raw_handle, const char* json_bytes,
                 return rc;
             }
         }
+        mutating_book = true;
         const auto res = h->book.install_baseline(
             {p::UpdateId{uid_val}, h->baseline_bids, h->baseline_asks});
+        mutating_book = false;
         if (res.disposition != p::InstallDisposition::Installed) {
             set_error("install_baseline rejected in current projection state");
             return kErrState;
         }
         return kOk;
     } catch (const std::exception& ex) {
+        if (mutating_book) {
+            h->book.reset();
+            set_error(ex.what());
+            return kErrInternal;
+        }
         set_error(ex.what());
         return kErrWire;
     }
@@ -246,6 +259,7 @@ int bmcp_book_apply_json(void* raw_handle, const char* json_bytes, std::size_t s
         set_error("null handle or diff_depth payload");
         return kErrArg;
     }
+    bool mutating_book = false;
     try {
         element obj;
         if (h->parser.parse(json_bytes, size).get(obj) != simdjson::SUCCESS || !obj.is_object()) {
@@ -308,7 +322,9 @@ int bmcp_book_apply_json(void* raw_handle, const char* json_bytes, std::size_t s
             }
         }
 
+        mutating_book = true;
         const auto res = h->book.apply({*range, prev_final, h->updates});
+        mutating_book = false;
         switch (res.disposition) {
         case p::ApplyDisposition::Applied: {
             const auto opt_book = h->book.synchronized_book();
@@ -337,6 +353,11 @@ int bmcp_book_apply_json(void* raw_handle, const char* json_bytes, std::size_t s
         }
         return kErrState;
     } catch (const std::exception& ex) {
+        if (mutating_book) {
+            h->book.reset();
+            set_error(ex.what());
+            return kErrInternal;
+        }
         set_error(ex.what());
         return kErrWire;
     }

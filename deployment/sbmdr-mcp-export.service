@@ -5,6 +5,9 @@ After=local-fs.target
 
 [Service]
 Type=oneshot
+User=bmdr
+Group=bmdr
+UMask=0027
 Environment=PYTHONPATH=/opt/sbmdr/current/python/src
 ExecStart=/opt/sbmdr/current/venv/bin/python /opt/sbmdr/current/deployment/publish_mcp_export.py --export-root /srv/recorder-data/S-BMDR/mcp-export --grant-read-user www-data --nginx-conf-out /etc/sbmdr/nginx-mcp-export.conf --backup-timeout-seconds 15 --retain-revisions 2
 TimeoutStartSec=300

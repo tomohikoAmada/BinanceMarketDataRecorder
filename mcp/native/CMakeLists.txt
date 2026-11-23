@@ -7,6 +7,9 @@ if(NOT BMD_PROJECTION_SOURCE_DIR AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/../../../
 endif()
 
 if(BMD_PROJECTION_SOURCE_DIR AND EXISTS "${BMD_PROJECTION_SOURCE_DIR}/CMakeLists.txt")
+    # Build Projection Core as a private static archive inside bmcp_l2 so Windows
+    # builds produce bmcp_l2.dll without requiring separate Projection DLL exports.
+    set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
     set(BMD_PROJECTION_BUILD_TESTS OFF CACHE BOOL "" FORCE)
     set(BMD_PROJECTION_BUILD_BENCHMARKS OFF CACHE BOOL "" FORCE)
     set(BMD_PROJECTION_BUILD_FUZZERS OFF CACHE BOOL "" FORCE)

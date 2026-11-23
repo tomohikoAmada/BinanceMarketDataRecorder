@@ -275,6 +275,9 @@ def main():
             market: str(Path("/srv/recorder-data/S-BMDR/metadata") / market)
             for market in roots
         }
+        for mpath in metadata_roots.values():
+            Path(mpath).mkdir(parents=True, exist_ok=True)
+            os.chown(mpath, user.pw_uid, user.pw_gid)
         Path("/etc/sbmdr/metadata-roots.json").write_text(
             json.dumps(metadata_roots, indent=2) + "\n"
         )

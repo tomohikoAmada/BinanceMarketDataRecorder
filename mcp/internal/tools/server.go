@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"os"
 	"path/filepath"
 	"sort"
@@ -813,11 +814,14 @@ func (s *Server) handleQueryOrderbook(ctx context.Context, _ *mcp.CallToolReques
 			asks = asks[:topK]
 		}
 		imb := computeTopKImbalance(bids, asks)
+		midPrice, spread := computeBestMidSpread(bids, asks)
 		rows = append(rows, map[string]any{
 			"symbol":                                   sym,
 			"market":                                   string(m),
 			"snapshot_fetched_utc":                     res.FetchedAt,
 			"update_id":                                strconv.FormatInt(body.LastUpdateID, 10),
+			"mid_price":                                midPrice,
+			"spread":                                   spread,
 			fmt.Sprintf("top_%d_depth_imbalance", topK): imb,
 			"bids":                                     bids,
 			"asks":                                     asks,
@@ -837,27 +841,69 @@ func (s *Server) handleQueryOrderbook(ctx context.Context, _ *mcp.CallToolReques
 	return nil, out, nil
 }
 
+func parseRatDecimal(raw string) (*big.Rat, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil, false
+	}
+	r, ok := new(big.Rat).SetString(s)
+	return r, ok
+}
+
+func formatRatTrimmed(r *big.Rat, scale int) string {
+	if r == nil {
+		return "0"
+	}
+	s := r.FloatString(scale)
+	if strings.Contains(s, ".") {
+		s = strings.TrimRight(s, "0")
+		s = strings.TrimRight(s, ".")
+	}
+	if s == "" || s == "-0" {
+		return "0"
+	}
+	return s
+}
+
+func computeBestMidSpread(bids, asks [][]string) (any, any) {
+	if len(bids) == 0 || len(asks) == 0 || len(bids[0]) < 1 || len(asks[0]) < 1 {
+		return nil, nil
+	}
+	bestBid, okB := parseRatDecimal(bids[0][0])
+	bestAsk, okA := parseRatDecimal(asks[0][0])
+	if !okB || !okA {
+		return nil, nil
+	}
+	spread := new(big.Rat).Sub(bestAsk, bestBid)
+	mid := new(big.Rat).Add(bestBid, bestAsk)
+	mid.Quo(mid, big.NewRat(2, 1))
+	return formatRatTrimmed(mid, 18), formatRatTrimmed(spread, 18)
+}
+
 func computeTopKImbalance(bids, asks [][]string) string {
-	var bidSum, askSum float64
+	bidSum := new(big.Rat)
+	askSum := new(big.Rat)
 	for _, lvl := range bids {
 		if len(lvl) >= 2 {
-			if q, err := strconv.ParseFloat(lvl[1], 64); err == nil {
-				bidSum += q
+			if q, ok := parseRatDecimal(lvl[1]); ok {
+				bidSum.Add(bidSum, q)
 			}
 		}
 	}
 	for _, lvl := range asks {
 		if len(lvl) >= 2 {
-			if q, err := strconv.ParseFloat(lvl[1], 64); err == nil {
-				askSum += q
+			if q, ok := parseRatDecimal(lvl[1]); ok {
+				askSum.Add(askSum, q)
 			}
 		}
 	}
-	denom := bidSum + askSum
-	if denom <= 0 {
+	denom := new(big.Rat).Add(bidSum, askSum)
+	if denom.Sign() <= 0 {
 		return "0"
 	}
-	return strconv.FormatFloat((bidSum-askSum)/denom, 'f', 8, 64)
+	diff := new(big.Rat).Sub(bidSum, askSum)
+	ratio := new(big.Rat).Quo(diff, denom)
+	return formatRatTrimmed(ratio, 12)
 }
 
 // ---------- 3. query_trades_and_liquidations ----------
@@ -1935,8 +1981,8 @@ type QueryMarketOverviewInput struct {
 	Symbols         []string `json:"symbols,omitempty" jsonschema:"Optional symbol filter"`
 	Symbol          string   `json:"symbol,omitempty" jsonschema:"Single symbol filter"`
 	Search          string   `json:"search,omitempty" jsonschema:"Keyword filter when action='capabilities'"`
-	IncludeRecorder bool     `json:"include_recorder,omitempty" jsonschema:"Include Recorder index & contract spec discovery (default true)"`
-	IncludeLiveREST bool     `json:"include_live_rest,omitempty" jsonschema:"Include live REST exchangeInfo / 24hr ticker (default true)"`
+	IncludeRecorder *bool    `json:"include_recorder,omitempty" jsonschema:"Include Recorder index & contract spec discovery (default true)"`
+	IncludeLiveREST *bool    `json:"include_live_rest,omitempty" jsonschema:"Include live REST exchangeInfo / 24hr ticker (default true)"`
 	RevisionID      string   `json:"revision_id,omitempty" jsonschema:"Pinned Recorder export revision ID"`
 	Offline         bool     `json:"offline,omitempty" jsonschema:"Offline zero-network mode"`
 }
@@ -1959,17 +2005,15 @@ func (s *Server) handleQueryMarketOverview(ctx context.Context, _ *mcp.CallToolR
 	if m == "" && strings.ToLower(strings.TrimSpace(in.Market)) == "" {
 		m = binance.MarketUSDM
 	}
+	includeRecorder := in.IncludeRecorder == nil || *in.IncludeRecorder
+	includeLiveREST := in.IncludeLiveREST == nil || *in.IncludeLiveREST
 	symbols := mergeSymbols(in.Symbols, in.Symbol)
 	out := map[string]any{
 		"action": "overview",
 		"market": in.Market,
 	}
 
-	// Default IncludeRecorder & IncludeLiveREST to true unless explicitly set false via JSON?
-	// Note: Go zero-value for bool is false, so if caller omits both or leaves default, interpret missing? Better: check both!
-	// Actually: in MCP JSON schema optional bool omits default false -> we should include both unless Offline disables REST or action explicitly excludes!
-	// Wait: let's treat IncludeRecorder = true whenever (in.RevisionID != "" || m == Spot || m == USDM || m == "") and always check unless caller asks otherwise; wait - if someone passes include_live_rest: true vs omitted, let's check both when market allows unless Offline!
-	if in.RevisionID != "" || m == binance.MarketSpot || m == binance.MarketUSDM || strings.ToLower(strings.TrimSpace(in.Market)) == "all" {
+	if includeRecorder && (in.RevisionID != "" || m == binance.MarketSpot || m == binance.MarketUSDM || strings.ToLower(strings.TrimSpace(in.Market)) == "all") {
 		if snap, sErr := s.Recorder.SyncSnapshotWithOptions(ctx, in.RevisionID, in.Offline, recorder.SyncOptions{
 			Market: string(m),
 		}); sErr == nil {
@@ -2066,12 +2110,13 @@ func (s *Server) handleQueryMarketOverview(ctx context.Context, _ *mcp.CallToolR
 				targetM = "usdm"
 			}
 			if plan, pErr := s.Recorder.PlanQuery(snap, targetM, []string{"rest_observations"}, 0, 0, false); pErr == nil && plan.ReadyChunksMatched > 0 {
+				// Slice to first + last rest_observations chunks BEFORE MaterializePlan to avoid downloading up to 64 MiB.
+				if len(plan.PlannedChunks) > 2 {
+					plan.PlannedChunks = []recorder.PlannedChunk{plan.PlannedChunks[0], plan.PlannedChunks[len(plan.PlannedChunks)-1]}
+					s.Recorder.RecomputePlanObjectMetrics(plan)
+				}
 				if plan.EstimatedDownloadBytes <= 64*1024*1024 || in.Offline {
 					if matErr := s.Recorder.MaterializePlan(ctx, plan, in.Offline, 64*1024*1024); matErr == nil {
-						// Inspect first + last rest_observations chunks to stay bounded and discover contract directory!
-						if len(plan.PlannedChunks) > 2 {
-							plan.PlannedChunks = []recorder.PlannedChunk{plan.PlannedChunks[0], plan.PlannedChunks[len(plan.PlannedChunks)-1]}
-						}
 						wReq := s.Recorder.BuildWorkerRequest("inspect_overview", plan)
 						wReq.Symbols = symbols
 						if wRes, wErr := s.Recorder.RunWorker(ctx, wReq); wErr == nil {
@@ -2089,7 +2134,7 @@ func (s *Server) handleQueryMarketOverview(ctx context.Context, _ *mcp.CallToolR
 		}
 	}
 
-	if !in.Offline && m != "" {
+	if includeLiveREST && !in.Offline && m != "" {
 		exCap, ok := binance.LookupCapability(string(m) + ".exchangeInfo")
 		if ok {
 			exParams := map[string]string{}
@@ -2209,7 +2254,40 @@ type ManageCacheInput struct {
 	RevisionID      string   `json:"revision_id,omitempty" jsonschema:"Pinned Recorder revision ID"`
 	Offline         bool     `json:"offline,omitempty" jsonschema:"Offline zero-network mode"`
 	JobID           string   `json:"job_id,omitempty" jsonschema:"Prefetch job_id for jobs/cancel/resume"`
+	IncludeItems    bool     `json:"include_items,omitempty" jsonschema:"When true for action='jobs', include full job items array (spilled if > 64 KiB)"`
 	Description     string   `json:"description,omitempty" jsonschema:"Human label for prefetch job"`
+}
+
+func summarizeJob(job *cache.PrefetchJob, includeItems bool) map[string]any {
+	if job == nil {
+		return nil
+	}
+	m := map[string]any{
+		"job_id":          job.JobID,
+		"description":     job.Description,
+		"state":           job.State,
+		"created_at":      job.CreatedAt,
+		"updated_at":      job.UpdatedAt,
+		"total_items":     job.TotalItems,
+		"completed_items": job.CompletedItems,
+		"total_bytes":     job.TotalBytes,
+		"completed_bytes": job.CompletedBytes,
+	}
+	if job.LastError != "" {
+		m["last_error"] = job.LastError
+	}
+	if includeItems {
+		m["items"] = job.Items
+	}
+	return m
+}
+
+func summarizeJobList(jobs []*cache.PrefetchJob, includeItems bool) []map[string]any {
+	out := make([]map[string]any, 0, len(jobs))
+	for _, j := range jobs {
+		out = append(out, summarizeJob(j, includeItems))
+	}
+	return out
 }
 
 func (s *Server) handleManageLocalCache(ctx context.Context, _ *mcp.CallToolRequest, in ManageCacheInput) (*mcp.CallToolResult, map[string]any, error) {
@@ -2225,10 +2303,10 @@ func (s *Server) handleManageLocalCache(ctx context.Context, _ *mcp.CallToolRequ
 			return nil, nil, err
 		}
 		jobs, _ := s.Jobs.ListJobs()
+		jobSummaries := summarizeJobList(jobs, false)
 		out := map[string]any{
 			"action":  "inspect",
 			"summary": summary,
-			"jobs":    jobs,
 		}
 		latestPath := filepath.Join(s.Cfg.DataDir, "recorder", "latest.json")
 		if raw, rErr := os.ReadFile(latestPath); rErr == nil {
@@ -2238,7 +2316,11 @@ func (s *Server) handleManageLocalCache(ctx context.Context, _ *mcp.CallToolRequ
 				out["cached_latest_generated_at"] = latest.GeneratedAtUTC
 			}
 		}
-		return nil, out, nil
+		budgeted, bErr := applyResponseBudget(s.Cfg, "cache_inspect_jobs", out, "jobs", jobSummaries, false, "jsonl", 20)
+		if bErr != nil {
+			return nil, nil, bErr
+		}
+		return nil, budgeted, nil
 
 	case "jobs":
 		if in.JobID != "" {
@@ -2246,13 +2328,54 @@ func (s *Server) handleManageLocalCache(ctx context.Context, _ *mcp.CallToolRequ
 			if err != nil {
 				return nil, nil, err
 			}
-			return nil, map[string]any{"action": "jobs", "job": job}, nil
+			budget := s.Cfg.ResponseBudgetBytes
+			if budget <= 0 {
+				budget = 64 * 1024
+			}
+			fullPayload := map[string]any{"action": "jobs", "job": job}
+			if !in.IncludeItems {
+				if raw, mErr := json.Marshal(fullPayload); mErr == nil && len(raw) <= budget-1024 {
+					return nil, fullPayload, nil
+				}
+				return nil, map[string]any{
+					"action":        "jobs",
+					"job":           summarizeJob(job, false),
+					"items_omitted": true,
+					"items_count":   len(job.Items),
+				}, nil
+			}
+			itemRows := make([]map[string]any, 0, len(job.Items))
+			for _, it := range job.Items {
+				itemRows = append(itemRows, map[string]any{
+					"key":           it.Key,
+					"dest_rel_path": it.DestRelPath,
+					"source_url":    it.SourceURL,
+					"sha256":        it.SHA256,
+					"size_bytes":    it.SizeBytes,
+					"completed":     it.Completed,
+					"error":         it.Error,
+				})
+			}
+			payload := map[string]any{
+				"action": "jobs",
+				"job":    summarizeJob(job, false),
+			}
+			budgeted, bErr := applyResponseBudget(s.Cfg, "cache_job_items", payload, "items", itemRows, false, "jsonl", 50)
+			if bErr != nil {
+				return nil, nil, bErr
+			}
+			return nil, budgeted, nil
 		}
 		jobs, err := s.Jobs.ListJobs()
 		if err != nil {
 			return nil, nil, err
 		}
-		return nil, map[string]any{"action": "jobs", "jobs": jobs}, nil
+		jobSummaries := summarizeJobList(jobs, in.IncludeItems)
+		budgeted, bErr := applyResponseBudget(s.Cfg, "cache_jobs", map[string]any{"action": "jobs"}, "jobs", jobSummaries, false, "jsonl", 50)
+		if bErr != nil {
+			return nil, nil, bErr
+		}
+		return nil, budgeted, nil
 
 	case "cancel":
 		if in.JobID == "" {
@@ -2879,18 +3002,36 @@ func (s *Server) resolveOrderbookPlan(
 		return true, nil
 	}
 
+	chunkPlanEarliestMin := func(p *recorder.QueryPlan) int64 {
+		var minNS int64
+		if p != nil {
+			for _, pc := range p.PlannedChunks {
+				cMin, _, hasRange := pc.Chunk.EffectiveTimeRangeNS(false)
+				if !hasRange || cMin <= 0 {
+					cMin = pc.Chunk.CreatedAtUTCNS
+				}
+				if cMin > 0 && (minNS == 0 || cMin < minNS) {
+					minNS = cMin
+				}
+			}
+		}
+		if minNS == 0 && p != nil {
+			for _, sp := range p.SelectedPartitions {
+				pMin := sp.Metadata.ReceiveTimeUTCRangeNS.Min
+				if pMin > 0 && (minNS == 0 || pMin < minNS) {
+					minNS = pMin
+				}
+			}
+		}
+		return minNS
+	}
+
 	if snapPlan != nil && snapPlan.ReadyChunksMatched > 0 {
 		if _, err := inspectCandidatePlan(snapPlan, symbols); err != nil {
 			return nil, planStart, err
 		}
 
-		earliestInspectedMin := int64(0)
-		for _, sp := range snapPlan.SelectedPartitions {
-			pMin := sp.Metadata.ReceiveTimeUTCRangeNS.Min
-			if pMin > 0 && (earliestInspectedMin == 0 || pMin < earliestInspectedMin) {
-				earliestInspectedMin = pMin
-			}
-		}
+		earliestInspectedMin := chunkPlanEarliestMin(snapPlan)
 		for missing := missingSnapSymbols(); len(missing) > 0 && earliestInspectedMin > 0; missing = missingSnapSymbols() {
 			olderPlan, oErr := s.Recorder.PlanQueryWithOptions(snap, recorder.PlanOptions{
 				Market:                   market,
@@ -2907,17 +3048,11 @@ func (s *Server) resolveOrderbookPlan(
 			if olderPlan == nil || olderPlan.ReadyChunksMatched == 0 {
 				break
 			}
-			nextEarliestMin := earliestInspectedMin
-			for _, sp := range olderPlan.SelectedPartitions {
-				pMin := sp.Metadata.ReceiveTimeUTCRangeNS.Min
-				if pMin > 0 && pMin < nextEarliestMin {
-					nextEarliestMin = pMin
-				}
-			}
+			nextEarliestMin := chunkPlanEarliestMin(olderPlan)
 			if _, err := inspectCandidatePlan(olderPlan, missing); err != nil {
 				return nil, planStart, err
 			}
-			if nextEarliestMin >= earliestInspectedMin {
+			if nextEarliestMin == 0 || nextEarliestMin >= earliestInspectedMin {
 				break
 			}
 			earliestInspectedMin = nextEarliestMin
@@ -2932,6 +3067,7 @@ func (s *Server) resolveOrderbookPlan(
 		EndUTCNS:                 endNS,
 		IncludePrecedingBaseline: true,
 		OrderbookMode:            true,
+		IncludeExchangeInfo:      true,
 		BaselineSnapshots:        baselineHints,
 	}
 	plan, err := s.Recorder.PlanQueryWithOptions(snap, stage2Opts)

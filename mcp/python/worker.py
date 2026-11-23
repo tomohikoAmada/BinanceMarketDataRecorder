@@ -64,6 +64,7 @@ _BMCP_ERR_ARG = -1
 _BMCP_ERR_WIRE = -2
 _BMCP_ERR_DECIMAL = -3
 _BMCP_ERR_STATE = -4
+_BMCP_ERR_INTERNAL = -5
 
 _NATIVE_LIB_CACHE: tuple[str, Any] | None = None
 
@@ -360,16 +361,31 @@ def _iter_partition_records(req: dict[str, Any]) -> Iterator[tuple[str, SourceCh
         pchunks = chunks_by_part.get(pid) or []
         return (len(pchunks), pid)
 
-    # Order partitions chronologically by earliest chunk manifest timestamp if possible.
+    # Read each .archive-manifest.json once and reuse the parsed/extracted payload when materializing.
+    manifest_cache: dict[str, tuple[bytes, int]] = {}
     part_order_keys: dict[str, tuple[int, str]] = {}
     for pid, pchunks in chunks_by_part.items():
         min_ts: int | None = None
         for ch in pchunks:
+            mp_str = str(ch["manifest_path"])
             try:
-                doc = json.loads(Path(str(ch["manifest_path"])).read_text(encoding="utf-8"))
-                rm = doc.get("raw_manifest") if isinstance(doc.get("raw_manifest"), dict) else doc
-                r = rm.get("receive_time_utc_range_ns") if isinstance(rm, dict) else None
-                t = int(r["min"]) if isinstance(r, dict) and "min" in r else int(rm.get("created_at_utc_ns") or 0)
+                if mp_str not in manifest_cache:
+                    raw_bytes = Path(mp_str).read_bytes()
+                    doc = json.loads(raw_bytes.decode("utf-8"))
+                    rm = doc.get("raw_manifest") if isinstance(doc.get("raw_manifest"), dict) else doc
+                    r = rm.get("receive_time_utc_range_ns") if isinstance(rm, dict) else None
+                    t = int(r["min"]) if isinstance(r, dict) and "min" in r else int(rm.get("created_at_utc_ns") or 0)
+                    b64 = doc.get("raw_manifest_bytes_base64")
+                    if isinstance(b64, str) and b64:
+                        mat_bytes = base64.b64decode(b64, validate=True)
+                    elif isinstance(doc.get("raw_manifest"), dict):
+                        mat_bytes = json.dumps(doc["raw_manifest"], sort_keys=True).encode("utf-8")
+                    elif doc.get("manifest_schema_version") == "raw-manifest.v1":
+                        mat_bytes = raw_bytes
+                    else:
+                        raise ValueError(f"cannot extract raw-manifest.v1 from {mp_str}")
+                    manifest_cache[mp_str] = (mat_bytes, t)
+                t = manifest_cache[mp_str][1]
                 if min_ts is None or (t > 0 and t < min_ts):
                     min_ts = t
             except Exception:
@@ -393,9 +409,15 @@ def _iter_partition_records(req: dict[str, Any]) -> Iterator[tuple[str, SourceCh
             layout = StorageLayout.from_root(root)
             manifest_paths: list[Path] = []
             for ch in part_chunks:
-                mp = Path(str(ch["manifest_path"]))
+                mp_str = str(ch["manifest_path"])
                 cid = str(ch["chunk_id"])
-                manifest_paths.append(_materialize_raw_manifest(mp, layout.manifests, cid))
+                cached_entry = manifest_cache.get(mp_str)
+                if cached_entry is not None:
+                    dest = layout.manifests / f"{cid}.manifest.json"
+                    dest.write_bytes(cached_entry[0])
+                    manifest_paths.append(dest)
+                else:
+                    manifest_paths.append(_materialize_raw_manifest(Path(mp_str), layout.manifests, cid))
 
             catalog = Catalog(catalog_path, read_only=True)
             try:
@@ -433,18 +455,24 @@ _KLINES_PARQUET_TYPES = {"trade_count": "int64", "source_chunk_count": "int64"}
 _TRADES_LIQ_FIELDS = [
     "record_type",
     "symbol",
+    "event_time_utc_ns",
     "trade_time_utc_ns",
     "order_trade_time_utc_ns",
     "receive_time_utc_ns",
     "agg_trade_id",
+    "first_trade_id",
+    "last_trade_id",
     "price",
     "average_price",
     "quantity",
+    "normal_quantity",
     "original_quantity",
     "filled_quantity",
+    "last_filled_quantity",
     "buyer_is_maker",
     "side",
     "order_type",
+    "time_in_force",
     "order_status",
     "qty_unit",
     "source",
@@ -460,6 +488,7 @@ _METRICS_FIELDS = [
     "mark_price",
     "index_price",
     "estimated_settle_price",
+    "mark_price_moving_average",
     "funding_rate",
     "next_funding_time_utc_ns",
     "open_interest",
@@ -915,7 +944,10 @@ def _is_valid_depth_snapshot(
     """Shared M6-P19 snapshot acceptance predicate for Stage 1 inspect and Stage 2 replay."""
     if not ok or src_stream != "depth_snapshot" or not isinstance(model, dict):
         return None
-    if any(flag in envelope.capture_flags for flag in ("malformed", "depth_snapshot_superseded")):
+    if any(
+        flag in envelope.capture_flags
+        for flag in ("malformed", "depth_snapshot_superseded", "depth_snapshot_too_old")
+    ):
         return None
     try:
         uid_val = int(model["lastUpdateId"])
@@ -1044,6 +1076,22 @@ class _NativeBookAdapter:
                 raise ValueError("WS payload is not a JSON object")
             first_u = int(raw["U"])
             final_u = int(raw["u"])
+            if first_u < 1 or final_u < first_u:
+                raise ValueError("diff_depth invalid U/u range")
+            if self.market != "spot" and "pu" in raw and raw["pu"] is not None:
+                int(raw["pu"])
+            for field_name in ("b", "a"):
+                side_levels = raw.get(field_name)
+                if side_levels is not None:
+                    if not isinstance(side_levels, list):
+                        raise ValueError(f"diff_depth {field_name} must be a list")
+                    for pair in side_levels:
+                        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                            raise ValueError(f"diff_depth {field_name} entry must be 2-tuple")
+                        if not isinstance(pair[0], str) or not isinstance(pair[1], str):
+                            raise ValueError(f"diff_depth {field_name} price/qty must be strings")
+                        Decimal(pair[0])
+                        Decimal(pair[1])
             if len(self._buffer) >= self.bootstrap_buffer_capacity:
                 self._buffer.clear()
                 self._overflowed = True
@@ -1069,6 +1117,10 @@ class _NativeBookAdapter:
             self._uid = None
             self._resync_required = True
             return False, False
+        if rc == _BMCP_ERR_INTERNAL:
+            err_msg = self._lib.last_error()
+            self.restart_bootstrap()
+            raise RuntimeError(f"{self.market}/{self.symbol} internal native error: {err_msg}")
         if rc == _BMCP_ERR_DECIMAL:
             raise _NativeDecimalError(f"{self.market}/{self.symbol}: {self._lib.last_error()}")
         if rc == _BMCP_ERR_WIRE:
@@ -1089,6 +1141,10 @@ class _NativeBookAdapter:
 
         self._lib.lib.bmcp_book_reset(self._handle)
         rc = self._lib.lib.bmcp_book_install_baseline_json(self._handle, baseline_json, len(baseline_json))
+        if rc == _BMCP_ERR_INTERNAL:
+            err_msg = self._lib.last_error()
+            self.restart_bootstrap()
+            raise RuntimeError(f"{self.market}/{self.symbol} baseline internal error: {err_msg}")
         if rc == _BMCP_ERR_DECIMAL:
             raise _NativeDecimalError(f"{self.market}/{self.symbol} baseline: {self._lib.last_error()}")
         if rc < 0:
@@ -1097,7 +1153,7 @@ class _NativeBookAdapter:
         self._buffer = []
         self._overflowed = False
         self._resync_required = False
-        for idx, (_c_first, c_final, c_payload) in enumerate(candidates):
+        for idx, (_c_first, _c_final, c_payload) in enumerate(candidates):
             step_rc = self._lib.lib.bmcp_book_apply_json(
                 self._handle,
                 c_payload,
@@ -1105,22 +1161,40 @@ class _NativeBookAdapter:
                 ct.byref(self._u64_first),
                 ct.byref(self._u64_final),
             )
+            if step_rc == _BMCP_ERR_INTERNAL:
+                err_msg = self._lib.last_error()
+                self.restart_bootstrap()
+                raise RuntimeError(f"{self.market}/{self.symbol} bridge internal error: {err_msg}")
             if step_rc == _BMCP_ERR_DECIMAL:
                 self._lib.lib.bmcp_book_reset(self._handle)
+                self._reliable = False
+                self._uid = None
                 raise _NativeDecimalError(f"{self.market}/{self.symbol} bridge: {self._lib.last_error()}")
             if step_rc == _BMCP_GAP:
                 self._lib.lib.bmcp_book_reset(self._handle)
                 self._reliable = False
                 self._uid = None
-                self._resync_required = True
-                self._buffer.extend(candidates[idx + 1 :])
+                self._resync_required = False
+                self._buffer.extend(candidates[idx:])
                 return SynchronizeResult.SEQUENCE_GAP
             if step_rc < 0:
                 self._lib.lib.bmcp_book_reset(self._handle)
+                self._reliable = False
+                self._uid = None
+                if step_rc == _BMCP_ERR_WIRE:
+                    continue
                 raise ValueError(f"{self.market}/{self.symbol} bridge: {self._lib.last_error()}")
 
+        if self._lib.lib.bmcp_book_status(self._handle) != 2:
+            self._lib.lib.bmcp_book_reset(self._handle)
+            self._reliable = False
+            self._uid = None
+            return SynchronizeResult.NEED_MORE_EVENTS
         uid_out = ct.c_uint64()
         if self._lib.lib.bmcp_book_last_update_id(self._handle, ct.byref(uid_out)) != 0:
+            self._lib.lib.bmcp_book_reset(self._handle)
+            self._reliable = False
+            self._uid = None
             raise RuntimeError(f"{self.market}/{self.symbol} synchronized book missing update_id")
         self._uid = int(uid_out.value)
         self._reliable = True
@@ -1183,11 +1257,14 @@ def _try_bridge(
 ) -> dict[str, Any] | None:
     if pending_snapshot is None or recon.is_reliable:
         return pending_snapshot
-    if isinstance(recon, _NativeBookAdapter):
-        res = recon.synchronize(int(pending_snapshot["uid"]), pending_snapshot["baseline_json"])
-    else:
-        snap = pending_snapshot["snapshot"]
-        res = recon.synchronize(snap)
+    try:
+        if isinstance(recon, _NativeBookAdapter):
+            res = recon.synchronize(int(pending_snapshot["uid"]), pending_snapshot["baseline_json"])
+        else:
+            snap = pending_snapshot["snapshot"]
+            res = recon.synchronize(snap)
+    except (ValueError, KeyError, TypeError):
+        return None
     if res in (SynchronizeResult.SYNCHRONIZED, SynchronizeResult.NEED_MORE_EVENTS):
         return None if res is SynchronizeResult.SYNCHRONIZED else pending_snapshot
     # SNAPSHOT_TOO_OLD / SEQUENCE_GAP -> discard old pending snapshot
@@ -1261,7 +1338,8 @@ def _run_query_orderbook(req: dict[str, Any]) -> dict[str, Any]:
     native_lib = _get_native_l2_lib(req)
 
     reconstructors: dict[tuple[str, str], LocalBookReconstructor | _NativeBookAdapter] = {}
-    exchange_scales: dict[tuple[str, str], tuple[int, int]] = {}
+    scale_timeline: dict[tuple[str, str], list[tuple[int, tuple[int, int]]]] = {}
+    unknown_scale_symbols: set[str] = set()
     last_conn: dict[tuple[str, str], str] = {}
     last_event_ts: dict[tuple[str, str], int] = {}
     current_diff_epoch: dict[tuple[str, str], int] = {}
@@ -1302,17 +1380,61 @@ def _run_query_orderbook(req: dict[str, Any]) -> dict[str, Any]:
 
     snapshot_queues: dict[tuple[str, str], list[tuple[int, int, int | None, Any, bytes | None, str]]] = {}
 
-    def get_recon(mkt: str, sym: str) -> LocalBookReconstructor | _NativeBookAdapter:
+    def _scale_at(key: tuple[str, str], ts_ns: int) -> tuple[tuple[int, int], bool]:
+        scale_key = ("spot" if key[0] == "spot" else "um_perpetual", key[1])
+        entries = scale_timeline.get(scale_key)
+        if not entries:
+            return (8, 8), False
+        chosen: tuple[int, int] | None = None
+        for spec_ts, scales in entries:
+            if spec_ts <= ts_ns:
+                chosen = scales
+            else:
+                break
+        if chosen is None:
+            return (8, 8), False
+        return chosen, True
+
+    def get_recon(mkt: str, sym: str, ts_ns: int = 0) -> LocalBookReconstructor | _NativeBookAdapter:
         key = (mkt, sym)
         r = reconstructors.get(key)
         if r is None:
             if native_lib is not None:
-                ps, qs = exchange_scales.get(key, (8, 8))
+                (ps, qs), known = _scale_at(key, ts_ns)
+                if not known:
+                    unknown_scale_symbols.add(sym)
                 r = _NativeBookAdapter(native_lib, mkt, sym, ps, qs)
             else:
                 r = LocalBookReconstructor(mkt, sym)  # type: ignore[arg-type]
             reconstructors[key] = r
         return r
+
+    def _ensure_scale_for_ts(
+        key: tuple[str, str],
+        sym: str,
+        ts_ns: int,
+        *,
+        reset_if_changed: bool,
+    ) -> LocalBookReconstructor | _NativeBookAdapter:
+        recon = get_recon(key[0], key[1], ts_ns)
+        if not isinstance(recon, _NativeBookAdapter) or native_lib is None:
+            return recon
+        desired_scale, known = _scale_at(key, ts_ns)
+        if not known:
+            unknown_scale_symbols.add(sym)
+            return recon
+        if (recon.price_scale, recon.qty_scale) == desired_scale:
+            return recon
+        if reset_if_changed and recon.is_reliable:
+            _reset_bootstrap_state(key, sym, ts_ns, "exchange_spec_changed")
+        saved_buf = list(recon._buffer) if not recon.is_reliable else []
+        saved_overflow = recon._overflowed if not recon.is_reliable else False
+        recon.close()
+        new_recon = _NativeBookAdapter(native_lib, key[0], key[1], desired_scale[0], desired_scale[1])
+        new_recon._buffer = saved_buf
+        new_recon._overflowed = saved_overflow
+        reconstructors[key] = new_recon
+        return new_recon
 
     def _reset_bootstrap_state(
         key: tuple[str, str],
@@ -1439,7 +1561,7 @@ def _run_query_orderbook(req: dict[str, Any]) -> dict[str, Any]:
         q = snapshot_queues.get(key)
         if not q:
             return
-        recon = get_recon(*key)
+        recon = get_recon(*key, up_to_ts_ns or 0)
         diff_epoch = current_diff_epoch.get(key)
         while q and (up_to_ts_ns is None or q[0][0] <= up_to_ts_ns):
             was_reliable = recon.is_reliable
@@ -1448,6 +1570,7 @@ def _run_query_orderbook(req: dict[str, Any]) -> dict[str, Any]:
                 continue
             if snap_epoch is not None and diff_epoch is not None and snap_epoch != diff_epoch:
                 continue
+            recon = _ensure_scale_for_ts(key, key[1], snap_ts, reset_if_changed=False)
             pending_snaps[key] = {
                 "snapshot": snap_obj,
                 "baseline_json": baseline_json,
@@ -1485,7 +1608,9 @@ def _run_query_orderbook(req: dict[str, Any]) -> dict[str, Any]:
                     ex_mkt = "spot" if env.market == "spot" else "um_perpetual"
                     for sym_name, scales in _extract_exchange_scales(model).items():
                         if not symbols or sym_name in symbols:
-                            exchange_scales[(ex_mkt, sym_name)] = scales
+                            scale_timeline.setdefault((ex_mkt, sym_name), []).append(
+                                (env.receive_time_utc_ns, scales)
+                            )
                     continue
                 checked = _is_valid_depth_snapshot(env, src_stream, model, ok)
                 if checked is None:
@@ -1530,6 +1655,9 @@ def _run_query_orderbook(req: dict[str, Any]) -> dict[str, Any]:
                     (env.receive_time_utc_ns, uid_val, snap_epoch, snap_obj, baseline_json, chunk.chunk_id)
                 )
 
+            for entries in scale_timeline.values():
+                entries.sort(key=lambda item: item[0])
+
             for q in snapshot_queues.values():
                 q.sort(key=lambda item: (item[0], item[1]))
 
@@ -1551,7 +1679,7 @@ def _run_query_orderbook(req: dict[str, Any]) -> dict[str, Any]:
                         continue
                     mkt = "spot" if env.market == "spot" else env.market
                     key = (mkt, sym)
-                    recon = get_recon(mkt, sym)
+                    recon = get_recon(mkt, sym, env.receive_time_utc_ns)
 
                     raw_diff_epoch = (
                         env.source_sequence.get("depthSnapshotEpoch")
@@ -1595,6 +1723,7 @@ def _run_query_orderbook(req: dict[str, Any]) -> dict[str, Any]:
                     # Drain snapshots arriving up to this event BEFORE offering upd so an already-due
                     # snapshot synchronizes prior buffered deltas at its true arrival time without peeking at upd.
                     drain_due_snapshots(writer, key, env.receive_time_utc_ns)
+                    recon = _ensure_scale_for_ts(key, sym, env.receive_time_utc_ns, reset_if_changed=True)
 
                     was_reliable = recon.is_reliable
                     prev_reliable_uid = recon.reliable_update_id
@@ -1606,13 +1735,13 @@ def _run_query_orderbook(req: dict[str, Any]) -> dict[str, Any]:
                     if isinstance(recon, _NativeBookAdapter):
                         try:
                             applied, frame_advanced = recon.offer_payload(env.raw_payload)
-                        except (KeyError, ValueError, TypeError, json.JSONDecodeError):
+                        except (KeyError, ValueError, TypeError, json.JSONDecodeError, InvalidOperation):
                             continue
-                        if recon.needs_resync:
+                        if was_reliable and recon.needs_resync and not applied:
                             _reset_bootstrap_state(key, sym, env.receive_time_utc_ns, "sequence_gap")
                             try:
                                 applied, frame_advanced = recon.offer_payload(env.raw_payload)
-                            except (KeyError, ValueError, TypeError, json.JSONDecodeError):
+                            except (KeyError, ValueError, TypeError, json.JSONDecodeError, InvalidOperation):
                                 continue
                         elif recon.bootstrap_buffer_overflowed:
                             _reset_bootstrap_state(
@@ -1770,6 +1899,7 @@ def _run_query_orderbook(req: dict[str, Any]) -> dict[str, Any]:
             "synchronized_at_window_start": reliable_start,
             "first_synchronized_utc_ns": str(sym_first_sync_ns[sym]) if sym in sym_first_sync_ns else None,
             "last_synchronized_utc_ns": str(sym_last_sync_ns[sym]) if sym in sym_last_sync_ns else None,
+            "spec_status": "unknown_default_8_8" if sym in unknown_scale_symbols else "observed",
         }
 
     stats["symbol_coverage"] = symbol_coverage
@@ -1860,11 +1990,15 @@ def _run_query_trades_and_liquidations(req: dict[str, Any]) -> dict[str, Any]:
                     row = {
                         "record_type": "agg_trade",
                         "symbol": sym,
+                        "event_time_utc_ns": str(int(p["E"]) * 1_000_000) if p.get("E") is not None else None,
                         "trade_time_utc_ns": str(t_ns),
                         "receive_time_utc_ns": str(env.receive_time_utc_ns),
                         "agg_trade_id": str(p["a"]),
+                        "first_trade_id": str(p["f"]) if p.get("f") is not None else None,
+                        "last_trade_id": str(p["l"]) if p.get("l") is not None else None,
                         "price": str(p["p"]),
                         "quantity": str(p["q"]),
+                        "normal_quantity": str(p["nq"]) if p.get("nq") is not None else None,
                         "buyer_is_maker": bool(p["m"]),
                         "qty_unit": qty_unit,
                         "source": "recorder",
@@ -1887,14 +2021,17 @@ def _run_query_trades_and_liquidations(req: dict[str, Any]) -> dict[str, Any]:
                     row = {
                         "record_type": "liquidation",
                         "symbol": sym,
+                        "event_time_utc_ns": str(int(p["E"]) * 1_000_000) if p.get("E") is not None else None,
                         "order_trade_time_utc_ns": str(t_ns),
                         "receive_time_utc_ns": str(env.receive_time_utc_ns),
                         "side": str(o.get("S")),
                         "order_type": str(o.get("o")),
+                        "time_in_force": str(o["f"]) if o.get("f") is not None else None,
                         "price": str(o.get("p")),
                         "average_price": str(o.get("ap")) if o.get("ap") is not None else None,
                         "original_quantity": str(o.get("q")),
                         "filled_quantity": str(o.get("z")),
+                        "last_filled_quantity": str(o["l"]) if o.get("l") is not None else None,
                         "order_status": str(o.get("X")),
                         "qty_unit": qty_unit,
                         "source": "recorder",
@@ -2004,6 +2141,7 @@ def _run_query_derivatives_metrics(req: dict[str, Any]) -> dict[str, Any]:
                         "mark_price": str(p["p"]),
                         "index_price": str(p["i"]),
                         "estimated_settle_price": str(p.get("P", "")),
+                        "mark_price_moving_average": str(p["ap"]) if p.get("ap") is not None else None,
                         "funding_rate": str(p["r"]),
                         "next_funding_time_utc_ns": str(int(p["T"]) * 1_000_000),
                         "source": "recorder",
@@ -2041,6 +2179,9 @@ def _run_query_derivatives_metrics(req: dict[str, Any]) -> dict[str, Any]:
                             "base_asset": entry.get("baseAsset"),
                             "quote_asset": entry.get("quoteAsset"),
                             "margin_asset": entry.get("marginAsset"),
+                            "price_precision": entry.get("pricePrecision"),
+                            "quantity_precision": entry.get("quantityPrecision"),
+                            "filters": entry.get("filters"),
                         }
                 elif src_stream == "open_interest" and isinstance(model, dict) and target_metric in ("all", "open_interest"):
                     sym = str(model.get("symbol") or scope_sym).upper()
@@ -2121,18 +2262,24 @@ def _run_query_derivatives_metrics(req: dict[str, Any]) -> dict[str, Any]:
 
 def dispatch(req: dict[str, Any]) -> dict[str, Any]:
     op = req.get("operation")
-    if op == "inspect_overview":
-        return _run_inspect_overview(req)
-    if op == "inspect_orderbook_snapshots":
-        return _run_inspect_orderbook_snapshots(req)
-    if op == "query_klines":
-        return _run_query_klines(req)
     if op == "query_orderbook":
         return _run_query_orderbook(req)
-    if op == "query_trades_and_liquidations":
-        return _run_query_trades_and_liquidations(req)
-    if op == "query_derivatives_metrics":
-        return _run_query_derivatives_metrics(req)
+    native_lib: _NativeL2Lib | None = None
+    try:
+        native_lib = _get_native_l2_lib(req)
+    except Exception:
+        native_lib = None
+    with _fast_canonical_cbor_context(native_lib):
+        if op == "inspect_overview":
+            return _run_inspect_overview(req)
+        if op == "inspect_orderbook_snapshots":
+            return _run_inspect_orderbook_snapshots(req)
+        if op == "query_klines":
+            return _run_query_klines(req)
+        if op == "query_trades_and_liquidations":
+            return _run_query_trades_and_liquidations(req)
+        if op == "query_derivatives_metrics":
+            return _run_query_derivatives_metrics(req)
     raise ValueError(f"unsupported worker operation: {op!r}")
 
 

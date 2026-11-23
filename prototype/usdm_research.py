@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
+import sqlite3
 from typing import Any
 
 import pyarrow as pa  # type: ignore[import-untyped]
@@ -1322,7 +1323,14 @@ def parse_usdm_envelope(
 
 
 def _external_roots_for(catalog: Catalog) -> dict[str, Path]:
-    if not catalog.storage_targets():
+    with sqlite3.connect(f"file:{catalog.path}?mode=ro", uri=True) as db:
+        has_table = (
+            db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='storage_targets'"
+            ).fetchone()
+            is not None
+        )
+    if not has_table or not catalog.storage_targets():
         return {}
     registry = StorageRegistry(catalog=catalog, volumes=volume_adapter())
     return {

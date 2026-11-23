@@ -106,10 +106,13 @@ inline fs::path create_partition(const fs::path& container, std::int64_t now) {
     const auto day = utc_day(now);
     const auto id = day + "T" + std::to_string(now) + "-" +
                     uuid_text(uuid_bytes());
+    const auto staging = container / "partitions" / (".staging-" + id);
     const auto root = container / "partitions" / id;
-    ensure_partition_dirs(root);
-    write_json_atomic(root / "partition.json",
+    ensure_partition_dirs(staging);
+    write_json_atomic(staging / "partition.json",
                       open_partition_metadata(id, now));
+    fs::rename(staging, root);
+    sync_directory(container / "partitions");
     write_current(container, id);
     return root;
 }
@@ -222,9 +225,12 @@ class Catalog {
 
     void transition(const std::string& id, const Json& from, const std::string& to,
                     std::int64_t timestamp, const std::string& evidence) {
+        std::string lower_to = to;
+        std::transform(lower_to.begin(), lower_to.end(), lower_to.begin(),
+                       [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
         statement("INSERT INTO chunk_transitions(chunk_id,from_state,to_state,occurred_at_utc_ns,"
                   "evidence_json,idempotency_key) VALUES(?,?,?,?,?,?)",
-                  Json::array({id, from, to, timestamp, evidence, to + ":" + id}));
+                  Json::array({id, from, to, timestamp, evidence, lower_to + ":" + id}));
     }
 
   public:
@@ -303,12 +309,19 @@ class Catalog {
         }
         if (!prior_has_table.empty()) {
             const std::string create =
-                "CREATE TABLE IF NOT EXISTS storage_targets AS "
-                "SELECT * FROM prior.storage_targets WHERE 0";
+                "CREATE TABLE IF NOT EXISTS storage_targets ("
+                "storage_id TEXT PRIMARY KEY, "
+                "volume_uuid TEXT NOT NULL, "
+                "volume_name TEXT, "
+                "filesystem_type TEXT, "
+                "relative_path TEXT NOT NULL, "
+                "marker_nonce TEXT NOT NULL, "
+                "registered_at_utc_ns INTEGER NOT NULL, "
+                "UNIQUE(volume_uuid, relative_path)"
+                ")";
             check(sqlite3_exec(db_.get(), create.c_str(), nullptr, nullptr, nullptr));
             const std::string insert =
-                "INSERT INTO storage_targets SELECT * FROM prior.storage_targets "
-                "WHERE NOT EXISTS (SELECT 1 FROM storage_targets)";
+                "INSERT OR IGNORE INTO storage_targets SELECT * FROM prior.storage_targets";
             check(sqlite3_exec(db_.get(), insert.c_str(), nullptr, nullptr, nullptr));
         }
         {
@@ -321,12 +334,16 @@ class Catalog {
             check(sqlite3_step(check_stmt.get()), SQLITE_ROW);
             if (sqlite3_column_int(check_stmt.get(), 0) != 0) {
                 const std::string create =
-                    "CREATE TABLE IF NOT EXISTS storage_control AS "
-                    "SELECT * FROM prior.storage_control WHERE 0";
+                    "CREATE TABLE IF NOT EXISTS storage_control ("
+                    "storage_id TEXT PRIMARY KEY REFERENCES storage_targets(storage_id), "
+                    "state TEXT NOT NULL, "
+                    "request_id TEXT, "
+                    "updated_at_utc_ns INTEGER NOT NULL, "
+                    "evidence_json TEXT NOT NULL"
+                    ")";
                 check(sqlite3_exec(db_.get(), create.c_str(), nullptr, nullptr, nullptr));
                 const std::string insert =
-                    "INSERT INTO storage_control SELECT * FROM prior.storage_control "
-                    "WHERE NOT EXISTS (SELECT 1 FROM storage_control)";
+                    "INSERT OR IGNORE INTO storage_control SELECT * FROM prior.storage_control";
                 check(sqlite3_exec(db_.get(), insert.c_str(), nullptr, nullptr, nullptr));
             }
         }
@@ -469,27 +486,43 @@ class Output {
     }
 };
 
+struct ZstdCompressor {
+    std::unique_ptr<ZSTD_CCtx, decltype(&ZSTD_freeCCtx)> context{nullptr, ZSTD_freeCCtx};
+    Bytes source;
+    Bytes destination;
+};
+
 std::pair<std::uint64_t, std::string> compress_active(const fs::path& active, const fs::path& temporary,
-                                                      std::uint64_t raw_bytes) {
+                                                      std::uint64_t raw_bytes,
+                                                      ZstdCompressor& scratch) {
     auto check = [](std::size_t result) {
         if (ZSTD_isError(result))
             throw std::runtime_error(ZSTD_getErrorName(result));
         return result;
     };
-    std::unique_ptr<ZSTD_CCtx, decltype(&ZSTD_freeCCtx)> context(ZSTD_createCCtx(), ZSTD_freeCCtx);
-    if (!context)
-        throw std::runtime_error("Zstd initialization failed");
-    check(ZSTD_CCtx_setParameter(context.get(), ZSTD_c_compressionLevel, 3));
-    check(ZSTD_CCtx_setParameter(context.get(), ZSTD_c_checksumFlag, 1));
-    check(ZSTD_CCtx_setParameter(context.get(), ZSTD_c_contentSizeFlag, 1));
-    check(ZSTD_CCtx_setParameter(context.get(), ZSTD_c_dictIDFlag, 0));
-    check(ZSTD_CCtx_setPledgedSrcSize(context.get(), raw_bytes));
+    if (!scratch.context) {
+        scratch.context.reset(ZSTD_createCCtx());
+        if (!scratch.context)
+            throw std::runtime_error("Zstd initialization failed");
+        check(ZSTD_CCtx_setParameter(scratch.context.get(), ZSTD_c_compressionLevel, 3));
+        check(ZSTD_CCtx_setParameter(scratch.context.get(), ZSTD_c_checksumFlag, 1));
+        check(ZSTD_CCtx_setParameter(scratch.context.get(), ZSTD_c_contentSizeFlag, 1));
+        check(ZSTD_CCtx_setParameter(scratch.context.get(), ZSTD_c_dictIDFlag, 0));
+    } else {
+        check(ZSTD_CCtx_reset(scratch.context.get(), ZSTD_reset_session_only));
+    }
+    check(ZSTD_CCtx_setPledgedSrcSize(scratch.context.get(), raw_bytes));
     std::ifstream input(active, std::ios::binary);
     if (!input)
         throw std::runtime_error("active read for compression failed");
     Output output(temporary);
     Sha256 digest;
-    Bytes source(ZSTD_CStreamInSize()), destination(ZSTD_CStreamOutSize());
+    if (scratch.source.empty())
+        scratch.source.resize(ZSTD_CStreamInSize());
+    if (scratch.destination.empty())
+        scratch.destination.resize(ZSTD_CStreamOutSize());
+    auto& source = scratch.source;
+    auto& destination = scratch.destination;
     std::uint64_t stored = 0;
     bool done = false;
     while (!done) {
@@ -501,7 +534,7 @@ std::pair<std::uint64_t, std::string> compress_active(const fs::path& active, co
         std::size_t remaining;
         do {
             ZSTD_outBuffer out{destination.data(), destination.size(), 0};
-            remaining = check(ZSTD_compressStream2(context.get(), &out, &in, mode));
+            remaining = check(ZSTD_compressStream2(scratch.context.get(), &out, &in, mode));
             output.write(destination.data(), out.pos);
             digest.add(destination.data(), out.pos);
             stored += out.pos;
@@ -554,6 +587,7 @@ class RecorderStorage {
     DepthRequests* requests_;
     std::map<std::string, std::unique_ptr<DepthBridge>> bridges_;
     Bytes scratch_;
+    ZstdCompressor compressor_;
     steady_clock::time_point next_sync_;
     std::int64_t sync_ns_ = 0;
     std::uint64_t ingress_drop_sequence_ = 0;
@@ -685,7 +719,7 @@ class RecorderStorage {
         const auto compressed_tmp = root_ / (sealed.string() + ".partial");
         const auto manifest_tmp = root_ / (manifest_path.string() + ".partial");
         auto [stored_bytes, stored_hash] =
-            compress_active(root_ / active, compressed_tmp, raw->bytes);
+            compress_active(root_ / active, compressed_tmp, raw->bytes, compressor_);
         const auto sealed_at = ns<system_clock>();
         Json manifest = {
             {"manifest_schema_version", "raw-chunk-manifest.v1"},
@@ -708,8 +742,8 @@ class RecorderStorage {
             {"capture_flags", raw->flags},
             {"gap", raw->flags.contains("sequence_gap")},
             {"overlap", false},
-            {"resync", raw->flags.contains("depth_bridge")},
-            {"complete", !raw->flags.contains("sequence_gap")},
+            {"resync", raw->flags.contains("orderbook_resync") || raw->flags.contains("depth_bridge")},
+            {"complete", !raw->flags.contains("sequence_gap") && !raw->flags.contains("malformed")},
             {"recovered", false},
             {"recovery", nullptr},
             {"record_count", raw->records},
@@ -919,6 +953,27 @@ class RecorderStorage {
             const auto now = utc_clock_();
             auto id = partition_layout::read_current(container_);
             bool reuse = false;
+            std::optional<fs::path> prior_catalog;
+            auto has_unrecovered = [](const fs::path& candidate) {
+                const auto active_dir = candidate / "data" / "active";
+                if (fs::is_directory(active_dir)) {
+                    for (const auto& entry : fs::directory_iterator(active_dir)) {
+                        (void)entry;
+                        return true;
+                    }
+                }
+                for (const auto* sub : {"sealed", "manifests"}) {
+                    const auto dir = candidate / "data" / sub;
+                    if (!fs::is_directory(dir))
+                        continue;
+                    for (const auto& entry : fs::directory_iterator(dir)) {
+                        const auto name = entry.path().filename().string();
+                        if (name.size() >= 8 && name.compare(name.size() - 8, 8, ".partial") == 0)
+                            return true;
+                    }
+                }
+                return false;
+            };
             if (!id.empty()) {
                 const auto candidate = container_ / "partitions" / id;
                 if (!fs::is_directory(candidate))
@@ -942,14 +997,24 @@ class RecorderStorage {
                         partition_has_receive_ = true;
                     }
                     reuse = true;
-                } else if (state != "closed") {
-                    if (const auto manifests =
-                            partition_layout::manifest_receive_range(candidate)) {
-                        partition_layout::close_partition(
-                            candidate, manifests->second, now, manifests->first);
-                    } else {
-                        partition_layout::close_partition(candidate, now, now);
+                } else {
+                    if (state != "closed") {
+                        if (has_unrecovered(candidate)) {
+                            throw std::runtime_error(
+                                "prior partition has unrecovered active or partial chunks; run recover_root.py before starting a new day partition: " +
+                                id);
+                        }
+                        if (const auto manifests =
+                                partition_layout::manifest_receive_range(candidate)) {
+                            partition_layout::close_partition(
+                                candidate, manifests->second, now, manifests->first);
+                        } else {
+                            partition_layout::close_partition(candidate, now, now);
+                        }
                     }
+                    const auto candidate_catalog = candidate / "state" / "catalog.sqlite";
+                    if (fs::is_regular_file(candidate_catalog))
+                        prior_catalog = candidate_catalog;
                 }
             }
             if (!reuse) {
@@ -959,8 +1024,12 @@ class RecorderStorage {
                 partition_created_ns_ = now;
             }
             partition_layout::ensure_partition_dirs(root_);
+            catalog_.emplace(root_ / "state/catalog.sqlite");
+            if (!reuse && prior_catalog)
+                catalog_->copy_archive_targets_from(*prior_catalog);
+        } else {
+            catalog_.emplace(root_ / "state/catalog.sqlite");
         }
-        catalog_.emplace(root_ / "state/catalog.sqlite");
         catalog_->startup(run_);
         start_sealer();
     }

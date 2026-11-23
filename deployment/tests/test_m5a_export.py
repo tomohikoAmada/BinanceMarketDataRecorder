@@ -722,3 +722,78 @@ def test_m6a_chunk_manifest_time_symbol_metadata_and_incremental_reuse(
     assert avail2["recorded_symbols"] == ["BTCUSDT", "ETHUSDT"]
     assert avail2["recorded_streams"] == ["agg_trade", "diff_depth"]
 
+
+def test_m7b_immutable_snapshots_equal_len_wal_and_4table_cpp_catalog(tmp_path: Path) -> None:
+    """M7-B B2/B3/B4: immutable rev_id snapshots survive equal-length WAL updates and 4-table C++ catalogs."""
+    active_spot = tmp_path / "active/spot"
+    part = _create_partition(
+        active_spot,
+        name="2026-11-22",
+        partition_id="2026-11-22",
+        state="open",
+        start_ns=1000,
+        end_ns=2000,
+        is_cold=False,
+    )
+    # Simulate a pure 4-table C++ catalog (drop Python-only tables, keep exact 4 C++ tables).
+    cpp_db = part / "state/catalog.sqlite"
+    conn = sqlite3.connect(cpp_db)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA wal_autocheckpoint=0")
+        for tbl in (
+            "archive_transactions",
+            "storage_control",
+            "storage_targets",
+            "quarantined_artifacts",
+            "source_availability",
+            "source_availability_gaps",
+        ):
+            conn.execute(f"DROP TABLE IF EXISTS {tbl}")
+        conn.execute(
+            "INSERT INTO chunks VALUES('c1','ACTIVE',NULL,NULL,NULL,1,10,10,'a','a',1000,1000)"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Also test half-created partition directory without partition.json (B4) and Day-1 missing cold_root.
+    (active_spot / "partitions" / "2026-11-23-staging").mkdir(parents=True)
+    export_root = tmp_path / "mcp-export"
+    roots_cfg, cold_cfg, archive_cfg, legacy_cfg = _write_configs(
+        tmp_path,
+        roots={"spot": str(active_spot)},
+        cold_roots={"spot": str(tmp_path / "cold/spot-missing-day1")},
+        archive_targets={},
+    )
+    configs = publish_mcp_export.discover_market_configs(
+        roots_config=roots_cfg,
+        metadata_roots_config=cold_cfg,
+        archive_targets_config=archive_cfg,
+        legacy_roots_config=legacy_cfg,
+    )
+    r1 = publish_mcp_export.publish_export(
+        export_root=export_root, configs=configs, retain_revisions=2
+    )
+    m1 = json.loads((export_root / r1["manifest_rel_path"]).read_text("utf-8"))
+    snap1_dir = export_root / m1["partitions"][0]["snapshot_rel_dir"]
+    snap1_cat_sha = m1["partitions"][0]["files"]["catalog_sqlite"]["sha256"]
+
+    # Update DB with equal-length WAL and publish rev 2 -> rev 1 snapshot stays readable & unchanged!
+    conn = sqlite3.connect(cpp_db)
+    try:
+        conn.execute("UPDATE chunks SET record_count=2 WHERE chunk_id='c1'")
+        conn.commit()
+    finally:
+        conn.close()
+    r2 = publish_mcp_export.publish_export(
+        export_root=export_root, configs=configs, retain_revisions=2
+    )
+    assert r2["revision_id"] != r1["revision_id"]
+    assert hashlib.sha256((snap1_dir / "catalog/catalog.sqlite").read_bytes()).hexdigest() == snap1_cat_sha
+    m2 = json.loads((export_root / r2["manifest_rel_path"]).read_text("utf-8"))
+    snap2_dir = export_root / m2["partitions"][0]["snapshot_rel_dir"]
+    assert snap1_dir != snap2_dir
+    with sqlite3.connect(snap2_dir / "catalog/catalog.sqlite") as s2:
+        assert s2.execute("SELECT record_count FROM chunks WHERE chunk_id='c1'").fetchone()[0] == 2
+

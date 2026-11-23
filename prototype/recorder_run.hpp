@@ -76,6 +76,9 @@ void run_core_rest(const std::string& port, Handoff& queue, const std::optional<
     }
     std::vector<std::uint64_t> completed(symbols.size(), 0);
     std::vector<steady_clock::time_point> retry(symbols.size(), start);
+    std::vector<unsigned> snapshot_failures(symbols.size(), 0);
+    unsigned consecutive_snapshots = 0;
+    constexpr unsigned max_consecutive_snapshots = 4;
     auto cooldown = start;
     auto epochs = [&] {
         std::vector<std::uint64_t> result;
@@ -96,11 +99,22 @@ void run_core_rest(const std::string& port, Handoff& queue, const std::optional<
         std::size_t selected = symbols.size();
         for (std::size_t i = 0; i < symbols.size(); ++i)
             if (observed[i] != completed[i] && (selected == symbols.size() || retry[i] < retry[selected])) selected = i;
-        const bool take_snapshot = selected != symbols.size();
+        const auto now = steady_clock::now();
+        bool take_snapshot = selected != symbols.size();
+        if (take_snapshot && next != polls.end() && next->due <= now &&
+            consecutive_snapshots >= max_consecutive_snapshots && retry[selected] > now) {
+            take_snapshot = false;
+        } else if (take_snapshot && next != polls.end() && next->due <= now &&
+                   consecutive_snapshots >= max_consecutive_snapshots) {
+            take_snapshot = false;
+        }
+        if (take_snapshot)
+            ++consecutive_snapshots;
+        else
+            consecutive_snapshots = 0;
         auto source = take_snapshot ? depth_source(usdm) : next->source;
         const auto epoch = take_snapshot ? observed[selected] : 0;
         if (take_snapshot) source.parameters["symbol"] = symbols[selected];
-        const auto now = steady_clock::now();
         auto due = std::max({take_snapshot ? retry[selected] : next->due, cooldown,
                              requests.ready_at(now), weights.ready_at(now, source.weight)});
         if (source.statistics)
@@ -124,7 +138,7 @@ void run_core_rest(const std::string& port, Handoff& queue, const std::optional<
         RestResult result{0, false, {}, {}};
         try {
             result = receive_rest(multi.get(), port, queue, ca, true, run, &source, usdm,
-                                  take_snapshot ? epoch : 0, source.stream == "exchange_info" ? config : nullptr,
+                                  take_snapshot ? epoch : 0, nullptr,
                                   config != nullptr);
         } catch (const IngressOverload&) { throw; }
           catch (const std::runtime_error& error) {
@@ -139,9 +153,16 @@ void run_core_rest(const std::string& port, Handoff& queue, const std::optional<
             status_line(Json{{"event", "REST_TRANSPORT_FAILURE"}, {"source", source.stream},
                              {"status", result.status}, {"error", result.transfer_error}});
         if (take_snapshot) {
-            if (result.valid && !result.dropped)
+            if (result.valid && !result.dropped) {
                 completed[selected] = epoch;
-            retry[selected] = steady_clock::now() + seconds(1);
+                snapshot_failures[selected] = 0;
+                retry[selected] = steady_clock::now() + seconds(1);
+            } else {
+                const auto shift = std::min<unsigned>(snapshot_failures[selected], 6U);
+                const auto delay_sec = std::min<std::int64_t>(60, 1LL << shift);
+                ++snapshot_failures[selected];
+                retry[selected] = steady_clock::now() + seconds(delay_sec);
+            }
         } else {
             // A valid old/empty bucket is retained once. No catch-up or old-bucket retries.
             next->due += next->period;
@@ -278,7 +299,7 @@ int record(int argc, char** argv) {
                                     config.has_value(), partitioned);
             std::vector<Message> batch;
             batch.reserve(32);
-            auto next_status = start + seconds(1);
+            auto next_status = start + seconds(5);
             auto next_sources = start + seconds(60);
             auto previous_status = start;
             auto previous_cpu = cpu_start;
@@ -294,8 +315,8 @@ int record(int argc, char** argv) {
                 for (auto& message : batch) {
                     storage.append(message);
                     ++records;
-                    storage.tick(false);
                 }
+                storage.tick(false);
                 if (!public_capture && test_pause.count() && !pause_start &&
                     records >= test_pause_warmup_records) {
                     pause_start = ns<steady_clock>();
@@ -348,7 +369,7 @@ int record(int argc, char** argv) {
                     }
                     previous_status = now;
                     previous_cpu = cpu;
-                    next_status = now + seconds(1);
+                    next_status = now + seconds(5);
                 }
             }
             const auto affected = overloads.load();
@@ -546,7 +567,8 @@ int record(int argc, char** argv) {
         }
     });
     while (!interrupted.load(std::memory_order_relaxed) && !token.stop_requested() &&
-           ws.wait_for(milliseconds(50)) != std::future_status::ready) {
+           ws.wait_for(milliseconds(50)) != std::future_status::ready &&
+           (!ws_market || ws_market->wait_for(milliseconds(0)) != std::future_status::ready)) {
     }
     stop.request_stop();
     std::exception_ptr failure;

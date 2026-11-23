@@ -3,6 +3,7 @@
 import argparse
 import base64
 import json
+import sqlite3
 from pathlib import Path
 
 from binance_market_data_recorder.normalize.raw import (
@@ -18,6 +19,15 @@ from binance_market_data_recorder.storage.platform import volume_adapter
 from partition_roots import reader_lock, resolve_roots
 
 
+def _table_exists(catalog_path: Path, table_name: str) -> bool:
+    with sqlite3.connect(f"file:{catalog_path}?mode=ro", uri=True) as db:
+        row = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            (table_name,),
+        ).fetchone()
+        return row is not None
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("data_root", type=Path)
@@ -29,7 +39,7 @@ def main() -> None:
             layout = StorageLayout.from_root(root)
             with Catalog(layout.catalog, read_only=True) as catalog:
                 external = {}
-                if catalog.storage_targets():
+                if _table_exists(layout.catalog, "storage_targets") and catalog.storage_targets():
                     registry = StorageRegistry(catalog=catalog, volumes=volume_adapter())
                     external = {
                         s["storage_id"]: Path(s["resolved_path"])

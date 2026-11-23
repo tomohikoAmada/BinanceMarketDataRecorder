@@ -7,6 +7,7 @@ import base64
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+import fcntl
 import hashlib
 import json
 import os
@@ -262,12 +263,17 @@ def discover_partitions(config: MarketDiscoveryConfig) -> list[DiscoveredPartiti
     for container, cold_root in containers:
         if not container.exists() and (cold_root is None or not cold_root.exists()):
             continue
-        for root_path in partition_roots(container, cold_root=cold_root):
+        effective_cold = cold_root if (cold_root is not None and cold_root.is_dir()) else None
+        for root_path in partition_roots(container, cold_root=effective_cold):
             resolved = root_path.resolve()
             if resolved in discovered:
                 continue
-            meta = partition_metadata(resolved)
-            partition_id = str(meta.get("partition_id") or resolved.name)
+            pjson = resolved / "partition.json"
+            if pjson.is_file():
+                meta = partition_metadata(resolved)
+                partition_id = str(meta.get("partition_id") or resolved.name)
+            else:
+                partition_id = resolved.name
             in_cold = any(
                 resolved == cold or cold in resolved.parents
                 for cold in config.cold_roots
@@ -287,9 +293,19 @@ def discover_partitions(config: MarketDiscoveryConfig) -> list[DiscoveredPartiti
             )
 
     def _sort_key(item: DiscoveredPartition) -> tuple[int, str, str]:
-        meta = partition_metadata(item.partition_root)
+        pjson = item.partition_root / "partition.json"
+        if pjson.is_file():
+            meta = partition_metadata(item.partition_root)
+            r = meta.get("receive_time_utc_range_ns")
+            start_val = (
+                (r.get("min") if isinstance(r, dict) else None)
+                or meta.get("created_at_utc_ns")
+                or 0
+            )
+        else:
+            start_val = 0
         return (
-            int(meta.get("start_utc_ns") or 0),
+            int(start_val),
             item.partition_id,
             str(item.partition_root),
         )
@@ -338,29 +354,63 @@ def _partition_fingerprint(
     return hasher.hexdigest(), catalog_stat.st_size, wal_bytes, wal_bytes == 0
 
 
+def _table_exists(connection: sqlite3.Connection, table_name: str) -> bool:
+    row = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        (table_name,),
+    ).fetchone()
+    return row is not None
+
+
+def _observe_volume_statuses_once() -> list[dict[str, Any]]:
+    try:
+        adapter = volume_adapter()
+        statuses: list[dict[str, Any]] = []
+        for vol in adapter.list_volumes():
+            mount = getattr(vol, "mount_point", None)
+            vid = getattr(vol, "volume_uuid", None)
+            if mount and vid:
+                statuses.append({"volume_uuid": str(vid), "mount_point": str(mount)})
+        return statuses
+    except Exception:
+        return []
+
+
 def _resolve_external_roots(
-    catalog: Catalog,
+    catalog: Catalog | None,
     connection: sqlite3.Connection,
     configured_targets: tuple[Path, ...],
+    preobserved_statuses: list[dict[str, Any]] | None = None,
 ) -> dict[str, Path]:
     """Resolve storage_id -> archive target directory via StorageRegistry + config fallback."""
 
     external: dict[str, Path] = {}
-    try:
-        registry = StorageRegistry(catalog=catalog, volumes=volume_adapter())
-        for status in registry.observe_statuses():
-            if status.get("state") in {"READY", "LOW_SPACE"} and status.get(
-                "resolved_path"
-            ):
+    if preobserved_statuses is not None:
+        for status in preobserved_statuses:
+            if status.get("state") in {"READY", "LOW_SPACE"} and status.get("resolved_path"):
                 external[str(status["storage_id"])] = Path(
                     str(status["resolved_path"])
                 ).resolve()
-    except Exception:
-        pass
+    elif catalog is not None and _table_exists(connection, "storage_targets"):
+        try:
+            registry = StorageRegistry(catalog=catalog, volumes=volume_adapter())
+            for status in registry.observe_statuses():
+                if status.get("state") in {"READY", "LOW_SPACE"} and status.get(
+                    "resolved_path"
+                ):
+                    external[str(status["storage_id"])] = Path(
+                        str(status["resolved_path"])
+                    ).resolve()
+        except Exception:
+            pass
 
-    rows = connection.execute(
-        "SELECT storage_id, relative_path FROM storage_targets"
-    ).fetchall()
+    rows = (
+        connection.execute(
+            "SELECT storage_id, relative_path FROM storage_targets"
+        ).fetchall()
+        if _table_exists(connection, "storage_targets")
+        else []
+    )
     for row in rows:
         storage_id = str(row["storage_id"])
         if storage_id in external:
@@ -491,61 +541,90 @@ def _inspect_snapshot_catalog(
     partition: DiscoveredPartition,
     external_roots: dict[str, Path],
     previous_chunks_by_id: dict[str, dict[str, Any]] | None = None,
+    target_indexes_cache: dict[str, dict[str, int]] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any], set[Path]]:
     """Build deterministic chunk, readiness, quarantine, and gap payloads from backup DB."""
 
     conn = sqlite3.connect(f"file:{snapshot_db_path}?mode=ro&immutable=1", uri=True)
     conn.row_factory = sqlite3.Row
     try:
-        chunks_rows = conn.execute(
-            """
-            SELECT chunk_id, state, partial_path, sealed_path, manifest_path,
-                   record_count, uncompressed_bytes, stored_bytes,
-                   uncompressed_sha256, stored_sha256,
-                   created_at_utc_ns, updated_at_utc_ns
-            FROM chunks
-            ORDER BY created_at_utc_ns ASC, chunk_id ASC
-            """
-        ).fetchall()
-        tx_rows = conn.execute(
-            """
-            SELECT transaction_id, chunk_id, storage_id, state, market, stream,
-                   source_relative_path, source_manifest_relative_path,
-                   target_relative_path, external_manifest_relative_path,
-                   stored_bytes, stored_sha256, verified_at_utc_ns, local_deleted_at_utc_ns
-            FROM archive_transactions
-            """
-        ).fetchall()
+        chunks_rows = (
+            conn.execute(
+                """
+                SELECT chunk_id, state, partial_path, sealed_path, manifest_path,
+                       record_count, uncompressed_bytes, stored_bytes,
+                       uncompressed_sha256, stored_sha256,
+                       created_at_utc_ns, updated_at_utc_ns
+                FROM chunks
+                ORDER BY created_at_utc_ns ASC, chunk_id ASC
+                """
+            ).fetchall()
+            if _table_exists(conn, "chunks")
+            else []
+        )
+        tx_rows = (
+            conn.execute(
+                """
+                SELECT transaction_id, chunk_id, storage_id, state, market, stream,
+                       source_relative_path, source_manifest_relative_path,
+                       target_relative_path, external_manifest_relative_path,
+                       stored_bytes, stored_sha256, verified_at_utc_ns, local_deleted_at_utc_ns
+                FROM archive_transactions
+                """
+            ).fetchall()
+            if _table_exists(conn, "archive_transactions")
+            else []
+        )
         tx_by_chunk = {str(r["chunk_id"]): dict(r) for r in tx_rows}
 
-        quarantine_rows = conn.execute(
-            """
-            SELECT artifact_id, relative_path, reason, sha256, quarantined_at_utc_ns
-            FROM quarantined_artifacts
-            ORDER BY quarantined_at_utc_ns ASC, artifact_id ASC
-            """
-        ).fetchall()
-        availability_rows = conn.execute(
-            "SELECT source_id, state_json FROM source_availability ORDER BY source_id ASC"
-        ).fetchall()
-        gap_rows = conn.execute(
-            """
-            SELECT gap_id, source_id, started_at_utc_ns, ended_at_utc_ns, evidence_json
-            FROM source_availability_gaps
-            ORDER BY started_at_utc_ns ASC, gap_id ASC
-            """
-        ).fetchall()
-        op_rows = conn.execute(
-            """
-            SELECT event_id, event_type, occurred_at_utc_ns, market, symbol, stream, gap_id
-            FROM operational_events
-            WHERE event_type IN ('STREAM_DISCONTINUITY_STARTED', 'STREAM_DISCONTINUITY_COMPLETED')
-            ORDER BY occurred_at_utc_ns ASC, event_id ASC
-            """
-        ).fetchall()
-        target_rows = conn.execute(
-            "SELECT storage_id, volume_uuid, relative_path FROM storage_targets ORDER BY storage_id ASC"
-        ).fetchall()
+        quarantine_rows = (
+            conn.execute(
+                """
+                SELECT artifact_id, relative_path, reason, sha256, quarantined_at_utc_ns
+                FROM quarantined_artifacts
+                ORDER BY quarantined_at_utc_ns ASC, artifact_id ASC
+                """
+            ).fetchall()
+            if _table_exists(conn, "quarantined_artifacts")
+            else []
+        )
+        availability_rows = (
+            conn.execute(
+                "SELECT source_id, state_json FROM source_availability ORDER BY source_id ASC"
+            ).fetchall()
+            if _table_exists(conn, "source_availability")
+            else []
+        )
+        gap_rows = (
+            conn.execute(
+                """
+                SELECT gap_id, source_id, started_at_utc_ns, ended_at_utc_ns, evidence_json
+                FROM source_availability_gaps
+                ORDER BY started_at_utc_ns ASC, gap_id ASC
+                """
+            ).fetchall()
+            if _table_exists(conn, "source_availability_gaps")
+            else []
+        )
+        op_rows = (
+            conn.execute(
+                """
+                SELECT event_id, event_type, occurred_at_utc_ns, market, symbol, stream, gap_id
+                FROM operational_events
+                WHERE event_type IN ('STREAM_DISCONTINUITY_STARTED', 'STREAM_DISCONTINUITY_COMPLETED')
+                ORDER BY occurred_at_utc_ns ASC, event_id ASC
+                """
+            ).fetchall()
+            if _table_exists(conn, "operational_events")
+            else []
+        )
+        target_rows = (
+            conn.execute(
+                "SELECT storage_id, volume_uuid, relative_path FROM storage_targets ORDER BY storage_id ASC"
+            ).fetchall()
+            if _table_exists(conn, "storage_targets")
+            else []
+        )
     finally:
         conn.close()
 
@@ -553,10 +632,12 @@ def _inspect_snapshot_catalog(
     ready_files_to_grant: set[Path] = set()
     recorded_symbols: set[str] = set()
     recorded_streams: set[str] = set()
-    target_indexes = {
-        sid: _scan_archive_target(target_root)
-        for sid, target_root in external_roots.items()
-    }
+    cache = target_indexes_cache if target_indexes_cache is not None else {}
+    target_indexes: dict[str, dict[str, int]] = {}
+    for sid, target_root in external_roots.items():
+        if sid not in cache:
+            cache[sid] = _scan_archive_target(target_root)
+        target_indexes[sid] = cache[sid]
     prev_chunks = previous_chunks_by_id or {}
     counts = {
         "total": 0,
@@ -765,7 +846,12 @@ def _load_previous_manifest(export_root: Path) -> dict[str, Any]:
         return {}
 
 
-def _snapshot_is_valid(export_root: Path, entry: dict[str, Any]) -> bool:
+def _snapshot_is_valid(
+    export_root: Path,
+    entry: dict[str, Any],
+    *,
+    verify_hashes: bool = True,
+) -> bool:
     files = entry.get("files")
     if not isinstance(files, dict):
         return False
@@ -775,13 +861,82 @@ def _snapshot_is_valid(export_root: Path, entry: dict[str, Any]) -> bool:
             return False
         rel = meta.get("url_path")
         expected_sha = meta.get("sha256")
+        expected_bytes = meta.get("bytes")
         if not isinstance(rel, str) or not isinstance(expected_sha, str):
             return False
         rel_in_export = rel.removeprefix("export/")
         path = export_root / rel_in_export
-        if not path.is_file() or _sha256_file(path) != expected_sha:
+        if not path.is_file():
+            return False
+        if isinstance(expected_bytes, int) and path.stat().st_size != expected_bytes:
+            return False
+        if verify_hashes and _sha256_file(path) != expected_sha:
             return False
     return True
+
+
+def _ensure_readable_by_user(
+    user: str,
+    *,
+    snapshot_dirs: list[Path],
+    snapshot_files: list[Path],
+    archive_files: set[Path],
+) -> None:
+    """Grant minimal read permissions only to newly created snapshot files/dirs and ungranted archive files."""
+    for d in snapshot_dirs:
+        if d.is_dir():
+            for p in [d, *d.rglob("*")]:
+                try:
+                    if p.is_dir():
+                        os.chmod(p, 0o755)
+                    elif p.is_file():
+                        os.chmod(p, 0o644)
+                except OSError:
+                    pass
+    for f in snapshot_files:
+        if f.is_file():
+            try:
+                os.chmod(f, 0o644)
+            except OSError:
+                pass
+
+    setfacl_bin = shutil.which("setfacl")
+    need_acl: list[str] = []
+    for f in sorted(archive_files):
+        if not f.is_file():
+            continue
+        mode = f.stat().st_mode
+        if (mode & stat.S_IROTH) != 0:
+            continue
+        if setfacl_bin:
+            need_acl.append(str(f))
+        else:
+            try:
+                os.chmod(f, mode | stat.S_IROTH)
+            except OSError as exc:
+                raise PermissionError(f"archive file unreadable by {user}: {f}") from exc
+    if need_acl and setfacl_bin:
+        chunk_size = 500
+        for start in range(0, len(need_acl), chunk_size):
+            subprocess.run(
+                [setfacl_bin, "-m", f"u:{user}:r", *need_acl[start : start + chunk_size]],
+                check=False,
+            )
+
+
+def _verify_paths_readable(paths: list[Path], *, read_user: str | None) -> None:
+    for p in paths:
+        if not p.is_file():
+            raise RuntimeError(f"published artifact missing before pointer switch: {p}")
+        if read_user and os.geteuid() == 0:
+            res = subprocess.run(
+                ["su", "-s", "/bin/sh", read_user, "-c", f'test -r "$1"', "_", str(p)],
+                check=False,
+            )
+            if res.returncode != 0:
+                raise PermissionError(f"artifact not readable by {read_user}: {p}")
+        elif not os.access(p, os.R_OK):
+            raise PermissionError(f"artifact not readable: {p}")
 
 
 def _grant_read_acls(
@@ -932,6 +1087,32 @@ def publish_export(
     start_monotonic = time.monotonic()
     export_root = export_root.resolve()
     export_root.mkdir(parents=True, exist_ok=True)
+    lock_path = export_root / ".publish.lock"
+    with lock_path.open("a+") as lock_handle:
+        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+        return _publish_export_locked(
+            start_monotonic=start_monotonic,
+            export_root=export_root,
+            configs=configs,
+            backup_timeout_seconds=backup_timeout_seconds,
+            retain_revisions=retain_revisions,
+            grant_read_user=grant_read_user,
+            nginx_conf_out=nginx_conf_out,
+            listen_addrs=listen_addrs,
+        )
+
+
+def _publish_export_locked(
+    *,
+    start_monotonic: float,
+    export_root: Path,
+    configs: dict[str, MarketDiscoveryConfig],
+    backup_timeout_seconds: float,
+    retain_revisions: int,
+    grant_read_user: str | None,
+    nginx_conf_out: Path | None,
+    listen_addrs: tuple[str, ...],
+) -> dict[str, Any]:
     previous_manifest = _load_previous_manifest(export_root)
     previous_by_key = {
         (p.get("market"), str(p.get("source_partition_root"))): p
@@ -947,6 +1128,9 @@ def publish_export(
     discovered_archive_roots: dict[str, Path] = {}
     published_partitions: list[dict[str, Any]] = []
     ready_files_to_grant: set[Path] = set()
+    new_snapshot_dirs: list[Path] = []
+    new_snapshot_files: list[Path] = []
+    target_indexes_cache: dict[str, dict[str, int]] = {}
     telemetry_partitions: list[dict[str, Any]] = []
     reused_count = 0
     backed_up_count = 0
@@ -961,15 +1145,23 @@ def publish_export(
                 fp, cat_bytes, wal_bytes, wal_empty = _partition_fingerprint(
                     part, layout, cfg.configured_archive_targets
                 )
+                p_meta_path = part.partition_root / "partition.json"
+                p_meta = (
+                    partition_metadata(part.partition_root)
+                    if p_meta_path.is_file()
+                    else {"partition_id": part.partition_id, "state": "open"}
+                )
+                is_closed = str(p_meta.get("state") or "") == "closed"
                 prev = previous_by_key.get((part.market, str(part.partition_root)))
                 can_reuse = (
                     part.is_cold
+                    and is_closed
                     and wal_empty
                     and prev is not None
                     and prev.get("fingerprint") == fp
                     and prev.get("chunk_metadata_version") == CHUNK_METADATA_VERSION
                     and int((prev.get("counts") or {}).get("pending") or 0) == 0
-                    and _snapshot_is_valid(export_root, prev)
+                    and _snapshot_is_valid(export_root, prev, verify_hashes=False)
                 )
 
                 if can_reuse:
@@ -992,7 +1184,7 @@ def publish_export(
 
                 backed_up_count += 1
                 part_t0 = time.monotonic()
-                snap_rel = f"snapshots/{part.market}/{part.partition_id}/{fp[:16]}"
+                snap_rel = f"snapshots/{part.market}/{part.partition_id}/{rev_id}"
                 staged_snap = staging_dir / snap_rel
                 staged_catalog_dir = staged_snap / "catalog"
                 staged_catalog_dir.mkdir(parents=True, exist_ok=True)
@@ -1011,16 +1203,21 @@ def publish_export(
                         finally:
                             dst_conn.close()
 
-                        ext_conn = sqlite3.connect(
-                            f"file:{staged_db}?mode=ro&immutable=1", uri=True
-                        )
-                        ext_conn.row_factory = sqlite3.Row
-                        try:
+                ext_conn = sqlite3.connect(
+                    f"file:{staged_db}?mode=ro&immutable=1", uri=True
+                )
+                ext_conn.row_factory = sqlite3.Row
+                try:
+                    external_roots = _resolve_external_roots(
+                        None, ext_conn, cfg.configured_archive_targets
+                    )
+                    if _table_exists(ext_conn, "storage_targets"):
+                        with Catalog(staged_db, read_only=True) as staged_cat:
                             external_roots = _resolve_external_roots(
-                                live_catalog, ext_conn, cfg.configured_archive_targets
+                                staged_cat, ext_conn, cfg.configured_archive_targets
                             )
-                        finally:
-                            ext_conn.close()
+                finally:
+                    ext_conn.close()
 
                 _verify_sqlite_integrity(staged_db)
                 previous_chunks = _load_previous_chunks_map(export_root, prev)
@@ -1030,13 +1227,13 @@ def publish_export(
                         partition=part,
                         external_roots=external_roots,
                         previous_chunks_by_id=previous_chunks,
+                        target_indexes_cache=target_indexes_cache,
                     )
                 )
                 ready_files_to_grant.update(part_grant_files)
                 for sid, target_path in external_roots.items():
                     discovered_archive_roots.setdefault(sid, target_path)
 
-                p_meta = partition_metadata(part.partition_root)
                 p_meta["market"] = part.market
                 p_meta["partition_id"] = part.partition_id
                 p_meta["is_cold"] = part.is_cold
@@ -1049,9 +1246,15 @@ def publish_export(
 
                 final_snap = export_root / snap_rel
                 final_snap.parent.mkdir(parents=True, exist_ok=True)
-                if final_snap.exists():
-                    shutil.rmtree(final_snap)
                 shutil.move(str(staged_snap), str(final_snap))
+                new_snapshot_dirs.append(final_snap)
+                for fname in (
+                    final_snap / "partition.json",
+                    final_snap / "catalog/catalog.sqlite",
+                    final_snap / "chunks.jsonl",
+                    final_snap / "availability.json",
+                ):
+                    new_snapshot_files.append(fname)
 
                 part_dur = round(time.monotonic() - part_t0, 6)
                 files_meta = {
@@ -1134,29 +1337,42 @@ def publish_export(
         }
         rev_manifest_path = rev_dir / "manifest.json"
         _atomic_write_json(rev_manifest_path, rev_manifest)
+        new_snapshot_dirs.append(rev_dir)
+        new_snapshot_files.append(rev_manifest_path)
 
-        # Self-validate every referenced snapshot before moving latest.json.
+        # Validate existence and sizes of referenced snapshots (newly written files were just hashed).
         for part_entry in published_partitions:
-            if not _snapshot_is_valid(export_root, part_entry):
+            if not _snapshot_is_valid(export_root, part_entry, verify_hashes=False):
                 raise RuntimeError(
                     f"snapshot validation failed for {part_entry['market']}/{part_entry['partition_id']}"
                 )
 
         if grant_read_user:
-            _grant_read_acls(
+            _ensure_readable_by_user(
                 grant_read_user,
-                export_root=export_root,
-                archive_roots=discovered_archive_roots,
-                files=ready_files_to_grant,
+                snapshot_dirs=new_snapshot_dirs,
+                snapshot_files=new_snapshot_files,
+                archive_files=ready_files_to_grant,
             )
+            _verify_paths_readable(new_snapshot_files, read_user=grant_read_user)
 
         if nginx_conf_out is not None:
             rendered_nginx = render_nginx_config(
                 export_root=export_root,
                 archive_roots=discovered_archive_roots,
                 listen_addrs=listen_addrs,
+            ).encode("utf-8")
+            existing_nginx = (
+                nginx_conf_out.read_bytes() if nginx_conf_out.is_file() else None
             )
-            _atomic_write_bytes(nginx_conf_out, rendered_nginx.encode("utf-8"))
+            if existing_nginx != rendered_nginx:
+                try:
+                    _atomic_write_bytes(nginx_conf_out, rendered_nginx)
+                except PermissionError:
+                    _atomic_write_bytes(
+                        export_root / ".nginx-mcp-export.conf.pending",
+                        rendered_nginx,
+                    )
 
         latest_payload = {
             "schema_version": EXPORT_SCHEMA_VERSION,
@@ -1172,7 +1388,13 @@ def publish_export(
             },
             "telemetry": rev_manifest["telemetry"],
         }
-        _atomic_write_json(export_root / "latest.json", latest_payload)
+        latest_path = export_root / "latest.json"
+        _atomic_write_json(latest_path, latest_payload)
+        if grant_read_user:
+            try:
+                os.chmod(latest_path, 0o644)
+            except OSError:
+                pass
 
         prune_stats = _prune_old_revisions(
             export_root, retain_revisions=retain_revisions

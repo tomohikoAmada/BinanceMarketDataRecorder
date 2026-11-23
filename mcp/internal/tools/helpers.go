@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -84,10 +85,17 @@ func writeRecordsFile(path, format string, rows []map[string]any) (string, error
 		if len(rows) == 0 {
 			return path, nil
 		}
+		headerSet := make(map[string]bool)
 		var headers []string
-		for k := range rows[0] {
-			headers = append(headers, k)
+		for _, r := range rows {
+			for k := range r {
+				if !headerSet[k] {
+					headerSet[k] = true
+					headers = append(headers, k)
+				}
+			}
 		}
+		sort.Strings(headers)
 		w := csv.NewWriter(f)
 		if err := w.Write(headers); err != nil {
 			return "", err
@@ -184,6 +192,9 @@ func applyResponseBudget(cfg *config.Config, toolPrefix string, payload map[stri
 			ext = "csv"
 		case "json":
 			ext = "json"
+		case "parquet":
+			warnings, _ := payload["warnings"].([]string)
+			payload["warnings"] = append(warnings, "parquet output is not directly supported by Go REST spill writer; fell back to jsonl")
 		}
 		outPath := makeResultFilePath(cfg, toolPrefix, ext)
 		written, wErr := writeRecordsFile(outPath, ext, fullRows)

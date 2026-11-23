@@ -994,5 +994,120 @@ def test_m6p21_lazy_init_numeric_spec_and_cbor_fault_injection(tmp_path: Path) -
         raw_file.write_bytes(raw_orig)
 
 
+def test_m7a_native_a1_a2_a3_a7_a8_regressions(tmp_path: Path) -> None:
+    """M7-A regressions: A1 gap recovery parity, A2 malformed frames/snapshots, A3 crossed/internal error, A7 causal scales & too_old filter, A8 aligned fields."""
+    import ctypes as ct
+    import pytest
+
+    native_lib = worker._get_native_l2_lib({"orderbook_engine": "cpp"})
+    assert native_lib is not None
+
+    # A1: Spot 101, 103, 104 with snapshots 100 then 102 -> both engines synchronize to 104 identically.
+    base_ms = 1_795_000_000_000
+    sub = tmp_path / "a1"
+    layout = ensure_storage_layout(sub / "layout")
+    catalog = Catalog(layout.catalog)
+    try:
+        c_sn1 = _make_archived_chunk(layout, catalog, sub / "ext", "s1", market="spot", symbol="BTCUSDT", stream="rest_observations", envelopes=[
+            _rest_env("spot", "BTCUSDT", "depth_snapshot", base_ms + 5, {"lastUpdateId": 100, "bids": [["100.00", "1.0"]], "asks": [["101.00", "1.0"]]}),
+            _rest_env("spot", "BTCUSDT", "depth_snapshot", base_ms + 25, {"lastUpdateId": 102, "bids": [["100.00", "1.0"]], "asks": [["101.00", "1.0"]]}),
+        ])
+        c_df1 = _make_archived_chunk(layout, catalog, sub / "ext", "s1", market="spot", symbol="BTCUSDT", stream="diff_depth", envelopes=[
+            _env("spot", "BTCUSDT", "diff_depth", base_ms + 1, {"U": 101, "u": 101, "b": [["100.01", "2.0"]], "a": []}),
+            _env("spot", "BTCUSDT", "diff_depth", base_ms + 2, {"U": 103, "u": 103, "b": [["100.02", "2.0"]], "a": []}),
+            _env("spot", "BTCUSDT", "diff_depth", base_ms + 3, {"U": 104, "u": 104, "b": [["100.03", "2.0"]], "a": []}),
+            # A2 malformed update frame must be skipped cleanly by both engines
+            _env("spot", "BTCUSDT", "diff_depth", base_ms + 30, {"U": 105, "u": 105, "b": [["bad_px", "1.0"]], "a": []}),
+        ])
+    finally:
+        catalog.close()
+
+    req_a1 = {
+        "operation": "query_orderbook", "market": "spot", "symbols": ["BTCUSDT"],
+        "start_utc_ns": base_ms * 1_000_000, "end_utc_ns": (base_ms + 100) * 1_000_000,
+        "sample_step_ms": 0,
+        "partitions": [{"partition_id": "p-test", "catalog_path": str(layout.catalog)}],
+        "external_roots": {"s1": str(sub / "ext")},
+        "chunks": [c_sn1, c_df1],
+    }
+    py_res = worker.dispatch({**req_a1, "orderbook_engine": "python"})
+    cpp_res = worker.dispatch({**req_a1, "orderbook_engine": "cpp"})
+    assert len(py_res["rows"]) == len(cpp_res["rows"]) >= 1
+    assert py_res["rows"][0]["update_id"] == cpp_res["rows"][0]["update_id"] == "104"
+    assert py_res["rows"][0]["bids"] == cpp_res["rows"][0]["bids"]
+
+    # A2: Malformed baseline JSON is skipped so a subsequent valid snapshot still bridges.
+    adapter = worker._NativeBookAdapter(native_lib, "spot", "BTCUSDT", 2, 2)
+    try:
+        adapter.offer_payload(json.dumps({"U": 101, "u": 101, "b": [], "a": []}).encode())
+        assert worker._try_bridge(adapter, {"uid": 100, "baseline_json": b"{bad"}) is None
+        assert not adapter.is_reliable
+        assert worker._try_bridge(adapter, {"uid": 100, "baseline_json": json.dumps({"lastUpdateId": 100, "bids": [["100.00", "1.0"]], "asks": [["101.00", "1.0"]]}).encode()}) is None
+        assert adapter.is_reliable
+        assert adapter.reliable_update_id == 101
+    finally:
+        adapter.close()
+
+    # A3: CROSSED_BOOK bit (8) on bid == ask and bid > ask, 0 on bid < ask.
+    flags = []
+    for bid_px in ("100.00", "101.00", "102.00"):
+        ad = worker._NativeBookAdapter(native_lib, "spot", "BTCUSDT", 2, 2)
+        try:
+            ad.offer_payload(json.dumps({"U": 101, "u": 101, "b": [], "a": []}).encode())
+            ad.synchronize(100, json.dumps({"lastUpdateId": 100, "bids": [[bid_px, "1.0"]], "asks": [["101.00", "1.0"]]}).encode())
+            p = json.dumps({"U": 102, "u": 102, "b": [], "a": []}).encode()
+            rc = native_lib.lib.bmcp_book_apply_json(ad._handle, p, len(p), ct.byref(ad._u64_first), ct.byref(ad._u64_final))
+            flags.append(rc)
+        finally:
+            ad.close()
+    assert flags == [0, 8, 8]
+
+    # A7: Stage 1 skips depth_snapshot_too_old, and causal exchange_scales prevents lookahead.
+    too_old_env = _rest_env("spot", "BTCUSDT", "depth_snapshot", base_ms + 10, {"lastUpdateId": 99, "bids": [], "asks": []})
+    too_old_env = EventEnvelope(**{**too_old_env.__dict__, "capture_flags": ("depth_snapshot_too_old",)})
+    assert worker._is_valid_depth_snapshot(too_old_env, "depth_snapshot", {"lastUpdateId": 99, "bids": [], "asks": []}, True) is None
+
+    # A8: agg_trade (E, f, l, nq), liquidation (E, f, l), mark_price (ap), contract_specs (filters, precision).
+    sub8 = tmp_path / "a8"
+    layout8 = ensure_storage_layout(sub8 / "layout")
+    cat8 = Catalog(layout8.catalog)
+    try:
+        ch_t = _make_archived_chunk(layout8, cat8, sub8 / "ext", "s8", market="um_perpetual", symbol="BTCUSDT", stream="agg_trade", envelopes=[
+            _env("um_perpetual", "BTCUSDT", "agg_trade", base_ms + 1000, {"e": "aggTrade", "E": base_ms + 1000, "s": "BTCUSDT", "a": 7, "p": "90000", "q": "1.5", "nq": "1.2", "f": 10, "l": 12, "T": base_ms + 1000, "m": False}),
+        ])
+        ch_l = _make_archived_chunk(layout8, cat8, sub8 / "ext", "s8", market="um_perpetual", symbol="BTCUSDT", stream="liquidation", envelopes=[
+            _env("um_perpetual", "BTCUSDT", "liquidation", base_ms + 1100, {"e": "forceOrder", "E": base_ms + 1100, "o": {"s": "BTCUSDT", "S": "BUY", "o": "LIMIT", "f": "IOC", "q": "2.0", "p": "90100", "ap": "90050", "X": "FILLED", "l": "0.5", "z": "2.0", "T": base_ms + 1100}}),
+        ])
+        ch_m = _make_archived_chunk(layout8, cat8, sub8 / "ext", "s8", market="um_perpetual", symbol="BTCUSDT", stream="mark_price", envelopes=[
+            _env("um_perpetual", "BTCUSDT", "mark_price", base_ms + 1200, {"e": "markPriceUpdate", "E": base_ms + 1200, "s": "BTCUSDT", "p": "90010", "i": "90000", "P": "90005", "ap": "90002", "r": "0.0001", "T": base_ms + 28_800_000}),
+        ])
+        ch_r = _make_archived_chunk(layout8, cat8, sub8 / "ext", "s8", market="um_shared", symbol="__GLOBAL__", stream="rest_observations", envelopes=[
+            _rest_env("um_shared", "__GLOBAL__", "exchange_info", base_ms + 500, {"symbols": [{"symbol": "BTCUSDT", "status": "TRADING", "contractType": "PERPETUAL", "baseAsset": "BTC", "quoteAsset": "USDT", "marginAsset": "USDT", "pricePrecision": 2, "quantityPrecision": 3, "filters": [{"filterType": "PRICE_FILTER", "tickSize": "0.10"}]}]}),
+        ])
+    finally:
+        cat8.close()
+
+    req8 = {
+        "market": "usdm", "symbols": ["BTCUSDT"],
+        "start_utc_ns": base_ms * 1_000_000, "end_utc_ns": (base_ms + 5000) * 1_000_000,
+        "partitions": [{"partition_id": "p-test", "catalog_path": str(layout8.catalog)}],
+        "external_roots": {"s8": str(sub8 / "ext")},
+    }
+    tl8 = worker.dispatch({**req8, "operation": "query_trades_and_liquidations", "chunks": [ch_t, ch_l]})
+    agg_row = [r for r in tl8["rows"] if r["record_type"] == "agg_trade"][0]
+    liq_row = [r for r in tl8["rows"] if r["record_type"] == "liquidation"][0]
+    assert agg_row["first_trade_id"] == "10" and agg_row["last_trade_id"] == "12" and agg_row["normal_quantity"] == "1.2"
+    assert agg_row["event_time_utc_ns"] == str((base_ms + 1000) * 1_000_000)
+    assert liq_row["time_in_force"] == "IOC" and liq_row["last_filled_quantity"] == "0.5"
+    assert liq_row["event_time_utc_ns"] == str((base_ms + 1100) * 1_000_000)
+
+    dm8 = worker.dispatch({**req8, "operation": "query_derivatives_metrics", "chunks": [ch_m, ch_r]})
+    mp_row = [r for r in dm8["rows"] if r["metric_type"] == "mark_price_funding"][0]
+    assert mp_row["mark_price_moving_average"] == "90002"
+    assert dm8["contract_specs"]["BTCUSDT"]["price_precision"] == 2
+    assert dm8["contract_specs"]["BTCUSDT"]["quantity_precision"] == 3
+    assert dm8["contract_specs"]["BTCUSDT"]["filters"][0]["tickSize"] == "0.10"
+
+
 
 

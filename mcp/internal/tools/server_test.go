@@ -1731,3 +1731,35 @@ elif op == "query_orderbook":
 		}
 	}
 }
+
+func TestM7A_SamePartitionBacktrack_CSVUnion_And_RatImbalance(t *testing.T) {
+	// A9.5: computeTopKImbalance + computeBestMidSpread exact decimal semantics.
+	bids := [][]string{{"100.10", "2.5"}, {"100.00", "1.5"}}
+	asks := [][]string{{"100.30", "1.0"}, {"100.40", "1.0"}}
+	mid, spread := computeBestMidSpread(bids, asks)
+	if mid != "100.2" || spread != "0.2" {
+		t.Fatalf("unexpected mid/spread: mid=%v spread=%v", mid, spread)
+	}
+	imb := computeTopKImbalance(bids, asks) // (4 - 2) / 6 = 0.333333333333
+	if !strings.HasPrefix(imb, "0.33333333") {
+		t.Fatalf("unexpected imbalance: %s", imb)
+	}
+
+	// A9.4: writeRecordsFile CSV scans all rows for sorted key union.
+	csvPath := filepath.Join(t.TempDir(), "union.csv")
+	rows := []map[string]any{
+		{"b": "1", "a": "2"},
+		{"a": "3", "c": "4"},
+	}
+	if _, err := writeRecordsFile(csvPath, "csv", rows); err != nil {
+		t.Fatal(err)
+	}
+	rawCSV, err := os.ReadFile(csvPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(rawCSV)), "\n")
+	if len(lines) != 3 || lines[0] != "a,b,c" || lines[2] != "3,,4" {
+		t.Fatalf("unexpected CSV union output: %v", lines)
+	}
+}

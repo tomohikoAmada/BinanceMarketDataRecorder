@@ -821,3 +821,40 @@ func TestM6Q3_BaselineSnapshotAvoidsRestChunkRewindAndKeepsPreSnapshotBridge(t *
 		t.Fatalf("expected stale pre-snapshot chunk depth-4 pruned via uMax: got=%v want=%v err=%v", chunkIDs(planStale), wantStale, err)
 	}
 }
+
+func TestM7A_RecomputePlanObjectMetricsWritesBackSlice(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{DataDir: dir, HTTPTimeout: 5 * time.Second}
+	cl := NewClient(cfg, cache.NewManager(dir, http.DefaultClient, 1, 0, nil))
+	rawBody := []byte("raw-bytes-a5")
+	rawSHA := shaHex(rawBody)
+	rawRel := filepath.Join("recorder", "storage", "s1", "raw", "c1.bmdr.zst")
+	manRel := filepath.Join("recorder", "storage", "s1", "manifests", "c1.json")
+	rawPath, _ := cl.CacheMgr.PathFor(rawRel)
+	manPath, _ := cl.CacheMgr.PathFor(manRel)
+	_ = os.MkdirAll(filepath.Dir(rawPath), 0o755)
+	_ = os.MkdirAll(filepath.Dir(manPath), 0o755)
+	_ = os.WriteFile(rawPath, rawBody, 0o644)
+	_ = os.WriteFile(manPath, []byte(`{"ok":true}`), 0o644)
+	_ = cache.WriteReceipt(rawPath, cache.Receipt{SHA256: rawSHA, SizeBytes: int64(len(rawBody))})
+	_ = cache.WriteReceipt(manPath, cache.Receipt{SHA256: shaHex([]byte(`{"ok":true}`)), SizeBytes: 11})
+
+	sz := int64(len(rawBody))
+	plan := &QueryPlan{
+		PlannedChunks: []PlannedChunk{{
+			PartitionID:       "p1",
+			LocalRawPath:      rawPath,
+			LocalManifestPath: manPath,
+			RawCached:         false,
+			ManifestCached:    false,
+			Chunk:             ChunkEntry{ChunkID: "c1", StoredSHA256: &rawSHA, StoredBytes: &sz},
+		}},
+	}
+	cl.RecomputePlanObjectMetrics(plan)
+	if !plan.PlannedChunks[0].RawCached || !plan.PlannedChunks[0].ManifestCached {
+		t.Fatalf("expected RecomputePlanObjectMetrics to mutate slice in place, got %+v", plan.PlannedChunks[0])
+	}
+	if !cl.PlanAllObjectsCached(plan) {
+		t.Fatalf("expected PlanAllObjectsCached true after recompute")
+	}
+}

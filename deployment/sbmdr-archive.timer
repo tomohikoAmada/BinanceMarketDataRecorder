@@ -3,7 +3,7 @@ Description=S-BMDR periodic sealed-file archival
 
 [Timer]
 OnActiveSec=15
-OnUnitInactiveSec=10
+OnUnitInactiveSec=30
 AccuracySec=5
 Persistent=true
 

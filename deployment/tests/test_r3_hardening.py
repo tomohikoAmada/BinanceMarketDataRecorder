@@ -512,6 +512,21 @@ def test_reader_lock_consolidation_blocks_migrate_and_no_metadata_move_lock(
     assert not (container / "state/metadata-move.lock").exists()
 
 
+def test_m7b_migrate_rejects_local_delete_pending_and_resolve_closed_current(tmp_path: Path) -> None:
+    """M7-B B4/B5: LOCAL_DELETE_PENDING is not terminal, and closed/migrated CURRENT outside window does not fail."""
+    assert "LOCAL_DELETE_PENDING" not in migrate_metadata.TERMINAL_ARCHIVE_STATES
+    container = tmp_path / "spot"
+    p_old = _make_partition(container, "p-old", "closed", 0, 100)
+    p_cur = _make_partition(container, "p-cur", "closed", 200, 300)
+    (container / "CURRENT").write_text("p-cur\n", encoding="utf-8")
+    cold = tmp_path / "cold"
+    report = migrate_metadata.migrate(container, cold)
+    assert set(report["migrated"]) == {"p-old", "p-cur"}
+    # Querying [0, 100) when CURRENT (p-cur) is closed & migrated to cold must succeed!
+    resolved = partition_roots.resolve_roots(container, cold_root=cold, start_ns=0, end_ns=100)
+    assert [p.name for p in resolved] == ["p-old"]
+
+
 def test_preflight_rejects_bad_cold_root_and_low_space_before_partial(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

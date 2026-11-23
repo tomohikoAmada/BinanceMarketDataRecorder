@@ -228,6 +228,19 @@ func (ch ChunkEntry) IsProvenNonDepthSnapshotREST() bool {
 	return false
 }
 
+// HasExchangeInfoMetadata reports whether sequence_ranges identifies a pure exchange_info rest_observations chunk.
+func (ch ChunkEntry) HasExchangeInfoMetadata() bool {
+	if ch.Stream != "rest_observations" || len(ch.SequenceRanges) == 0 {
+		return false
+	}
+	if ssRaw, ok := ch.SequenceRanges["sourceStream"].(map[string]any); ok {
+		minS, _ := ssRaw["min"].(string)
+		maxS, _ := ssRaw["max"].(string)
+		return minS == "exchange_info" && maxS == "exchange_info"
+	}
+	return false
+}
+
 // HasDepthSnapshotMetadata reports whether sequence_ranges permits a rest_observations chunk to contain a depth snapshot.
 func (ch ChunkEntry) HasDepthSnapshotMetadata() bool {
 	if ch.Stream != "rest_observations" {
@@ -328,6 +341,7 @@ type PlanOptions struct {
 	IncludePrecedingBaseline bool
 	PreferExchangeTime       bool
 	OrderbookMode            bool
+	IncludeExchangeInfo      bool
 	BaselineSnapshots        map[string]OrderbookBaselineHint
 }
 
@@ -1101,14 +1115,28 @@ func (c *Client) PlanQueryWithOptions(snap *SyncedSnapshot, opts PlanOptions) (*
 		}
 	}
 
+	latestPreExchangeInfoChunk := make(map[string]int)
+
 	for idx, cand := range allCandidates {
 		ch := cand.ch
-		if opts.OrderbookMode && ch.Stream == "rest_observations" && ch.IsProvenNonDepthSnapshotREST() {
+		isExchangeInfo := opts.IncludeExchangeInfo && ch.HasExchangeInfoMetadata()
+		if opts.OrderbookMode && ch.Stream == "rest_observations" && ch.IsProvenNonDepthSnapshotREST() && !isExchangeInfo {
 			continue
 		}
 		if cand.hasDataRange {
 			if opts.EndUTCNS > 0 && cand.minNS >= opts.EndUTCNS {
 				continue
+			}
+			if isExchangeInfo {
+				inOrAfterStart := opts.StartUTCNS <= 0 || cand.maxNS == 0 || cand.maxNS >= opts.StartUTCNS
+				if inOrAfterStart {
+					chosen[ch.ChunkID] = true
+				} else {
+					latestPreExchangeInfoChunk[ch.Market+"|"+ch.SymbolName()] = idx
+				}
+				if ch.IsProvenNonDepthSnapshotREST() {
+					continue
+				}
 			}
 			if opts.OrderbookMode && ch.Stream == "rest_observations" {
 				if b, resolved := lookupResolvedBaseline(ch.SymbolName()); resolved {
@@ -1181,6 +1209,12 @@ func (c *Client) PlanQueryWithOptions(snap *SyncedSnapshot, opts PlanOptions) (*
 					recordRestSnapshotStart(ch.Market+"|"+ch.SymbolName(), ch.SymbolName(), ch.CreatedAtUTCNS, true)
 				}
 			}
+		}
+	}
+
+	if opts.IncludeExchangeInfo {
+		for _, idx := range latestPreExchangeInfoChunk {
+			chosen[allCandidates[idx].ch.ChunkID] = true
 		}
 	}
 
@@ -1458,7 +1492,8 @@ func (c *Client) RecomputePlanObjectMetrics(plan *QueryPlan) {
 
 	seenCat := make(map[string]bool)
 	seenObjPath := make(map[string]bool)
-	for _, pc := range plan.PlannedChunks {
+	for i := range plan.PlannedChunks {
+		pc := &plan.PlannedChunks[i]
 		ch := pc.Chunk
 		if minNS, _, hasRange := ch.ReceiveTimeRangeNS(); hasRange && minNS > 0 {
 			if plan.BaselineStartUTCNS == 0 || minNS < plan.BaselineStartUTCNS {

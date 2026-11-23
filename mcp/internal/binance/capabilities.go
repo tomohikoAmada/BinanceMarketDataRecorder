@@ -64,8 +64,10 @@ const (
 	COINMDocURL       = "https://developers.binance.com/docs/derivatives/coin-margined-futures/market-data/rest-api/Get-Funding-Info"
 	COINMWSBaseURL    = "wss://dstream.binance.com/ws"
 	OptionsDocURL       = "https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-options/api/rest-api/market-data"
-	OptionsWSBaseURL    = USDMWSBaseURL
-	OptionsPublicWSURL  = USDMPublicWSURL
+	// Deprecated/Frozen (D2): COIN-M and Options are frozen for live/recording commitments.
+	// Research-only historical queries remain preserved.
+	OptionsWSBaseURL    = "wss://nbstream.binance.com/eoptions/ws"
+	OptionsPublicWSURL  = "wss://nbstream.binance.com/eoptions/public/ws"
 	OptionsWSDocURL     = "https://developers.binance.com/docs/derivatives/option/websocket-market-streams"
 	SpotWSBaseURL     = "wss://stream.binance.com:9443/ws"
 	VisionDocURL      = "https://github.com/binance/binance-public-data/blob/master/README.md"
