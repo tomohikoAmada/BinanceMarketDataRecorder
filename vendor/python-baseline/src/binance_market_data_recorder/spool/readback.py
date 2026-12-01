@@ -83,6 +83,9 @@ class ArtifactReadback:
 
 
 def file_signature(stat: os.stat_result) -> tuple[int, ...]:
+    if os.name == "nt":
+        # Windows fstat/stat ctime_ns can diverge from POSIX inode ctime semantics.
+        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 

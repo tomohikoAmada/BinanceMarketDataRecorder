@@ -49,6 +49,10 @@ class StorageLayout:
 
 
 def _fsync_directory(path: Path) -> None:
+    if os.name == "nt":
+        # Windows CRT os.open(..., O_RDONLY) raises PermissionError on directories.
+        # Linux/macOS production hosts continue executing full POSIX directory fsync.
+        return
     descriptor = os.open(path, os.O_RDONLY)
     try:
         os.fsync(descriptor)

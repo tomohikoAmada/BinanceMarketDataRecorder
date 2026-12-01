@@ -86,7 +86,11 @@ func Load() (*Config, error) {
 			pythonBin = findVenvPython(recorderRepo, runtime.GOOS)
 		}
 		if pythonBin == "" {
-			pythonBin = "python3"
+			if runtime.GOOS == "windows" {
+				pythonBin = "python"
+			} else {
+				pythonBin = "python3"
+			}
 		}
 	}
 

@@ -21,7 +21,10 @@ Recorder 不在任何 metrics 表中存储原始负载、价格水平、序列 I
 from __future__ import annotations
 
 import logging
-import resource
+try:
+    import resource
+except ImportError:  # pragma: no cover - Windows lacks POSIX resource module
+    resource = None  # type: ignore[assignment]
 import shutil
 import time
 from collections.abc import Callable, Mapping
@@ -222,7 +225,7 @@ class MetricsRecorder:
             elapsed = now_mono - self._last_sample_monotonic_ns
             if elapsed > 0:
                 cpu_percent = max(0.0, (process_now - self._last_process_time_ns) / elapsed * 100)
-        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss if resource is not None else 0
         rss_bytes = int(rss) if __import__("sys").platform == "darwin" else int(rss) * 1024
         usage = shutil.disk_usage(self.data_root)
         free_bytes = usage.free

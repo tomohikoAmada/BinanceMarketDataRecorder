@@ -72,7 +72,13 @@ _NATIVE_LIB_CACHE: tuple[str, Any] | None = None
 def _native_lib_candidates() -> list[Path]:
     names = ["bmcp_l2.dll", "libbmcp_l2.dll"] if os.name == "nt" else (["libbmcp_l2.dylib"] if sys.platform == "darwin" else ["libbmcp_l2.so"])
     here = Path(__file__).resolve().parent
-    roots = [here, _RECORDER_REPO / "mcp" / "bin", _RECORDER_REPO / "mcp" / "native" / "build"]
+    roots = [
+        here,
+        _RECORDER_REPO / "mcp" / "bin",
+        _RECORDER_REPO / "mcp" / "native" / "build" / "Release",
+        _RECORDER_REPO / "mcp" / "native" / "build" / "RelWithDebInfo",
+        _RECORDER_REPO / "mcp" / "native" / "build",
+    ]
     out: list[Path] = []
     for root in roots:
         for name in names:

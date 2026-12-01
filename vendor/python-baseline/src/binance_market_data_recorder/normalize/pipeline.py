@@ -23,7 +23,10 @@ Normalizer 将已验证的 SEALED Raw chunk(以及可选的 archive-verified 外
 
 from __future__ import annotations
 
-import fcntl
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows lacks POSIX fcntl
+    fcntl = None  # type: ignore[assignment]
 import hashlib
 import heapq
 import json
@@ -143,13 +146,31 @@ class _NormalizationLock:
 
     def __enter__(self) -> _NormalizationLock:
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        descriptor = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
-        os.fchmod(descriptor, 0o600)
-        try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            os.close(descriptor)
-            raise NormalizationError("another normalization build is active") from exc
+        descriptor = os.open(
+            self.path,
+            os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0),
+            0o600,
+        )
+        if hasattr(os, "fchmod"):
+            os.fchmod(descriptor, 0o600)
+        if os.name == "nt":  # pragma: no cover - Windows locking fallback
+            import msvcrt
+
+            try:
+                os.lseek(descriptor, 0, os.SEEK_SET)
+                msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+            except OSError as exc:
+                os.close(descriptor)
+                raise NormalizationError("another normalization build is active") from exc
+        else:
+            if fcntl is None:
+                os.close(descriptor)
+                raise NormalizationError("POSIX fcntl unavailable for normalization lock")
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                os.close(descriptor)
+                raise NormalizationError("another normalization build is active") from exc
         self._descriptor = descriptor
         return self
 
@@ -158,7 +179,13 @@ class _NormalizationLock:
         self._descriptor = None
         if descriptor is not None:
             try:
-                fcntl.flock(descriptor, fcntl.LOCK_UN)
+                if os.name == "nt":  # pragma: no cover - Windows unlock fallback
+                    import msvcrt
+
+                    os.lseek(descriptor, 0, os.SEEK_SET)
+                    msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+                elif fcntl is not None:
+                    fcntl.flock(descriptor, fcntl.LOCK_UN)
             finally:
                 os.close(descriptor)
 
@@ -219,7 +246,9 @@ def _atomic_json(path: Path, document: Mapping[str, object]) -> None:
             raise NormalizationError(f"existing immutable manifest differs: {path}")
         return
     partial = path.with_name(f".{path.name}.{uuid4().hex}.partial")
-    descriptor = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    descriptor = os.open(
+        partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600
+    )
     try:
         view = memoryview(body)
         while view:
@@ -621,7 +650,8 @@ def _write_parquet(
             )
     finally:
         writer.close()
-    descriptor = os.open(partial, os.O_RDONLY)
+    open_flags = (os.O_RDWR | getattr(os, "O_BINARY", 0)) if os.name == "nt" else os.O_RDONLY
+    descriptor = os.open(partial, open_flags)
     try:
         os.fsync(descriptor)
     finally:

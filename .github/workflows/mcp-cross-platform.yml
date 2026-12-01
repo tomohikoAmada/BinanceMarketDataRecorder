@@ -1,0 +1,85 @@
+name: MCP Cross-Platform CI (Windows + macOS + Linux)
+
+on:
+  push:
+    branches: ["S-BMDR", "main"]
+  pull_request:
+    branches: ["S-BMDR", "main"]
+  workflow_dispatch:
+
+jobs:
+  mcp-go-and-python:
+    name: MCP Go + Python + Native L2 (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout BinanceMarketDataProjection (sibling for native bmcp_l2 build)
+        run: |
+          git clone --depth 1 https://github.com/tomohikoAmada/BinanceMarketDataProjection.git ../BinanceMarketDataProjection
+        shell: bash
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+          cache-dependency-path: mcp/go.sum
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install simdjson (macOS)
+        if: runner.os == 'macOS'
+        run: brew install simdjson
+
+      - name: Install simdjson (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsimdjson-dev
+
+      - name: Build native bmcp_l2 shared library (macOS / Linux)
+        if: runner.os != 'Windows'
+        run: |
+          cmake -S mcp/native -B mcp/native/build -DCMAKE_BUILD_TYPE=Release \
+            -DBMD_PROJECTION_SOURCE_DIR="$(pwd)/../BinanceMarketDataProjection"
+          cmake --build mcp/native/build --target bmcp_l2 -j4
+        shell: bash
+
+      - name: Build native bmcp_l2.dll (Windows MSVC + vcpkg)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vcpkgRoot = $env:VCPKG_INSTALLATION_ROOT
+          if (-not $vcpkgRoot) { $vcpkgRoot = "C:\vcpkg" }
+          & "$vcpkgRoot\vcpkg.exe" install "simdjson:x64-windows"
+          cmake -S mcp/native -B mcp/native/build `
+            -G "Visual Studio 17 2022" -A x64 `
+            -DCMAKE_TOOLCHAIN_FILE="$vcpkgRoot/scripts/buildsystems/vcpkg.cmake" `
+            -DVCPKG_TARGET_TRIPLET=x64-windows `
+            -DBMD_PROJECTION_SOURCE_DIR="$((Resolve-Path ..\BinanceMarketDataProjection).Path)"
+          cmake --build mcp/native/build --config Release --target bmcp_l2
+          Get-ChildItem mcp/native/build/Release
+
+      - name: Install Python worker test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest pyarrow cbor2 pydantic google-crc32c zstandard duckdb
+        shell: bash
+
+      - name: Verify native L2 auto-discovery & run worker pytest (7/7)
+        run: |
+          python -c "import sys; sys.path.insert(0, 'mcp/python'); import worker; lib = worker._get_native_l2_lib({'orderbook_engine': 'cpp'}); assert lib is not None; print('NATIVE_AUTO_LOADED', lib.path, lib.simdjson_impl)"
+          python -m pytest mcp/python/test_worker.py -v
+        shell: bash
+
+      - name: Run Go MCP tests (5/5) & build binance-data-mcp binary
+        working-directory: mcp
+        run: |
+          go test -count=1 ./...
+          go build -o bin/binance-data-mcp ./cmd/binance-data-mcp
+        shell: bash

@@ -11,7 +11,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,6 +28,45 @@ import (
 	"github.com/tomohikoAmada/BinanceMarketDataMCP/internal/config"
 	"github.com/tomohikoAmada/BinanceMarketDataMCP/internal/recorder"
 )
+
+func resolveTestPythonBin(t *testing.T) string {
+	t.Helper()
+	if envPy := strings.TrimSpace(os.Getenv("SBMDR_PYTHON_BIN")); envPy != "" {
+		return envPy
+	}
+	if _, file, _, ok := runtime.Caller(0); ok {
+		// file is <repo>/mcp/internal/tools/server_test.go -> repo is 3 dirs up from tools/
+		repoDir := filepath.Clean(filepath.Join(filepath.Dir(file), "..", "..", ".."))
+		var venvCandidates []string
+		if runtime.GOOS == "windows" {
+			venvCandidates = []string{
+				filepath.Join(repoDir, ".venv", "Scripts", "python.exe"),
+				filepath.Join(repoDir, ".venv", "bin", "python"),
+			}
+		} else {
+			venvCandidates = []string{
+				filepath.Join(repoDir, ".venv", "bin", "python"),
+				filepath.Join(repoDir, ".venv", "Scripts", "python.exe"),
+			}
+		}
+		for _, c := range venvCandidates {
+			if st, err := os.Stat(c); err == nil && !st.IsDir() {
+				return c
+			}
+		}
+	}
+	names := []string{"python3", "python"}
+	if runtime.GOOS == "windows" {
+		names = []string{"python", "python3"}
+	}
+	for _, name := range names {
+		if p, err := exec.LookPath(name); err == nil {
+			return p
+		}
+	}
+	t.Fatal("unable to locate Python interpreter for mock worker test")
+	return ""
+}
 
 type testRewriteRT struct {
 	base string
@@ -764,7 +805,7 @@ elif op == "query_orderbook":
 	if err := os.WriteFile(mockWorkerPath, []byte(mockWorkerPy), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	recCfg.PythonBin = "/Users/amada/Documents/Development/Crypto/BinanceMarketDataRecorder/.venv/bin/python"
+	recCfg.PythonBin = resolveTestPythonBin(t)
 	recCfg.WorkerScript = mockWorkerPath
 
 	revID := "rev-m6r1-e2e"
@@ -1192,7 +1233,7 @@ else:
 	if err := os.WriteFile(mockWorkerPath, []byte(mockWorkerPy), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	cfg.PythonBin = "/Users/amada/Documents/Development/Crypto/BinanceMarketDataRecorder/.venv/bin/python"
+	cfg.PythonBin = resolveTestPythonBin(t)
 	cfg.WorkerScript = mockWorkerPath
 
 	revID := "rev-m6d2-metrics"
@@ -1359,7 +1400,7 @@ elif op == "query_orderbook":
 	if err := os.WriteFile(mockWorkerPath, []byte(mockWorkerPy), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	cfg.PythonBin = "/Users/amada/Documents/Development/Crypto/BinanceMarketDataRecorder/.venv/bin/python"
+	cfg.PythonBin = resolveTestPythonBin(t)
 	cfg.WorkerScript = mockWorkerPath
 
 	revID := "rev-m6q3-e2e"
@@ -1519,7 +1560,7 @@ elif op == "query_orderbook":
 	if err := os.WriteFile(mockWorkerPath, []byte(mockWorkerPy), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	cfg.PythonBin = "/Users/amada/Documents/Development/Crypto/BinanceMarketDataRecorder/.venv/bin/python"
+	cfg.PythonBin = resolveTestPythonBin(t)
 	cfg.WorkerScript = mockWorkerPath
 
 	addHTTPChunk := func(id, sym, stream string, lo, hi int64, chunkSeq map[string]any, manSeq map[string]any, connIDs []string, rawSize int) map[string]any {

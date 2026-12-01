@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -480,9 +481,9 @@ func VisionRelativePath(req VisionArchiveRequest) (string, error) {
 	case MarketSpot:
 		marketPrefix = "spot"
 	case MarketUSDM:
-		marketPrefix = filepath.Join("futures", "um")
+		marketPrefix = path.Join("futures", "um")
 	case MarketCOINM:
-		marketPrefix = filepath.Join("futures", "cm")
+		marketPrefix = path.Join("futures", "cm")
 	case MarketOptions:
 		if ds != "BVOLIndex" && ds != "EOHSummary" {
 			return "", fmt.Errorf("Vision dataset %s unsupported for market %s", ds, req.Market)
@@ -499,13 +500,13 @@ func VisionRelativePath(req VisionArchiveRequest) (string, error) {
 			return "", fmt.Errorf("Vision dataset %s requires interval", ds)
 		}
 		filename := fmt.Sprintf("%s-%s-%s.zip", sym, vi, period)
-		return filepath.Join(marketPrefix, cad, ds, sym, vi, filename), nil
+		return path.Join(marketPrefix, cad, ds, sym, vi, filename), nil
 	}
 	if ds == "BVOLIndex" {
-		return filepath.Join("option", cad, ds, sym, fmt.Sprintf("%s-%s.zip", sym, period)), nil
+		return path.Join("option", cad, ds, sym, fmt.Sprintf("%s-%s.zip", sym, period)), nil
 	}
 	filename := fmt.Sprintf("%s-%s-%s.zip", sym, ds, period)
-	return filepath.Join(marketPrefix, cad, ds, sym, filename), nil
+	return path.Join(marketPrefix, cad, ds, sym, filename), nil
 }
 
 // FetchVisionArchive downloads and checksum-verifies any supported daily/monthly Binance Vision ZIP archive

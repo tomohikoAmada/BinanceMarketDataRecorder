@@ -915,16 +915,22 @@ def test_m6p21_lazy_init_numeric_spec_and_cbor_fault_injection(tmp_path: Path) -
     # 1. Lazy normalize __init__ preserves all 5 exports and imports worker without fcntl/pyarrow.
     import binance_market_data_recorder.normalize as norm
     assert all(getattr(norm, name) is not None for name in norm.__all__)
-    probe_script = Path("/Users/amada/Documents/Development/Crypto/Milestone Plan/evidence/mcp-native-20261118/import_probe.py")
-    if probe_script.is_file():
-        repo_root = Path(__file__).resolve().parents[2]
-        out_raw = subprocess.check_output(
-            [sys.executable, str(probe_script), str(repo_root), "--mask-unix"],
-            text=True,
-        )
-        out_doc = json.loads(out_raw)
-        assert out_doc["loaded"]["pyarrow"] is False
-        assert out_doc["loaded"]["binance_market_data_recorder.normalize.pipeline"] is False
+    repo_root = Path(__file__).resolve().parents[2]
+    probe_code = (
+        "import json, sys; "
+        "sys.modules['fcntl'] = None; "
+        "sys.modules['resource'] = None; "
+        f"sys.path.insert(0, {str(repo_root / 'mcp' / 'python')!r}); "
+        "import worker; "
+        "print(json.dumps({'loaded': {"
+        "'pyarrow': 'pyarrow' in sys.modules, "
+        "'pipeline': 'binance_market_data_recorder.normalize.pipeline' in sys.modules"
+        "}}))"
+    )
+    out_raw = subprocess.check_output([sys.executable, "-c", probe_code], text=True)
+    out_doc = json.loads(out_raw)
+    assert out_doc["loaded"]["pyarrow"] is False
+    assert out_doc["loaded"]["pipeline"] is False
 
     # 2. Exact NumericSpec from exchange_info & explicit rejection of inexact/overflow decimals.
     native_lib = worker._get_native_l2_lib({"orderbook_engine": "cpp"})

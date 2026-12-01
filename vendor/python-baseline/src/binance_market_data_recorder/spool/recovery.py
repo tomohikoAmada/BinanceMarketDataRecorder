@@ -458,7 +458,7 @@ def recover_partials(
             continue
         if scan.is_tail_truncatable:
             truncated_bytes = scan.file_size - scan.valid_end
-            descriptor = os.open(path, os.O_RDWR)
+            descriptor = os.open(path, os.O_RDWR | getattr(os, "O_BINARY", 0))
             try:
                 os.ftruncate(descriptor, scan.valid_end)
                 os.fsync(descriptor)

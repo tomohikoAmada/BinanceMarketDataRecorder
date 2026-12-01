@@ -177,7 +177,9 @@ def _sha256_file(path: Path) -> str:
 def _atomic_json(path: Path, document: dict[str, object]) -> None:
     partial = path.with_suffix(path.suffix + ".partial")
     body = (json.dumps(document, sort_keys=True, separators=(",", ":")) + "\n").encode()
-    descriptor = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    descriptor = os.open(
+        partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600
+    )
     try:
         view = memoryview(body)
         while view:
@@ -252,7 +254,11 @@ def _compress(
         write_dict_id=False,
         threads=0,
     )
-    descriptor = os.open(target_partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    descriptor = os.open(
+        target_partial,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0),
+        0o600,
+    )
     try:
         with (
             source_path.open("rb", buffering=0) as source,

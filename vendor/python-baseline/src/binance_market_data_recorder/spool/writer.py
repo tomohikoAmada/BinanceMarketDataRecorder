@@ -124,7 +124,7 @@ class RawChunkWriter:
         self.operation_observer = operation_observer
         self._descriptor = os.open(
             self.path,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0),
             0o600,
         )
         self._opened_monotonic = time.monotonic()
