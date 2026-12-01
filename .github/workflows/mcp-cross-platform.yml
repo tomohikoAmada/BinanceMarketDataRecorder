@@ -58,7 +58,7 @@ jobs:
           if (-not $vcpkgRoot) { $vcpkgRoot = "C:\vcpkg" }
           & "$vcpkgRoot\vcpkg.exe" install "simdjson:x64-windows"
           cmake -S mcp/native -B mcp/native/build `
-            -G "Visual Studio 17 2022" -A x64 `
+            -A x64 `
             -DCMAKE_TOOLCHAIN_FILE="$vcpkgRoot/scripts/buildsystems/vcpkg.cmake" `
             -DVCPKG_TARGET_TRIPLET=x64-windows `
             -DBMD_PROJECTION_SOURCE_DIR="$((Resolve-Path ..\BinanceMarketDataProjection).Path)"
