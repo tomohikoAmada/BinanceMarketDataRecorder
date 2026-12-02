@@ -3,6 +3,7 @@ package cache
 import (
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -32,17 +33,27 @@ type JobItem struct {
 
 // PrefetchJob tracks durable chunk-level/file-level bulk download progress across cancellations and restarts.
 type PrefetchJob struct {
-	JobID          string    `json:"job_id"`
-	Description    string    `json:"description"`
-	State          string    `json:"state"` // queued | running | completed | cancelled | failed
-	CreatedAt      string    `json:"created_at"`
-	UpdatedAt      string    `json:"updated_at"`
-	TotalItems     int       `json:"total_items"`
-	CompletedItems int       `json:"completed_items"`
-	TotalBytes     int64     `json:"total_bytes"`
-	CompletedBytes int64     `json:"completed_bytes"`
-	Items          []JobItem `json:"items"`
-	LastError      string    `json:"last_error,omitempty"`
+	JobID              string         `json:"job_id"`
+	Description        string         `json:"description"`
+	State              string         `json:"state"` // queued | running | completed | cancelled | failed
+	CreatedAt          string         `json:"created_at"`
+	UpdatedAt          string         `json:"updated_at"`
+	TotalItems         int            `json:"total_items"`
+	CompletedItems     int            `json:"completed_items"`
+	TotalBytes         int64          `json:"total_bytes"`
+	CompletedBytes     int64          `json:"completed_bytes"`
+	PlanFile           string         `json:"plan_file,omitempty"`
+	CompletedBitmapB64 string         `json:"completed_bitmap_b64,omitempty"`
+	FailedItems        map[int]string `json:"failed_items,omitempty"`
+	Items              []JobItem      `json:"items,omitempty"`
+	LastError          string         `json:"last_error,omitempty"`
+}
+
+type jobPlanFile struct {
+	JobID       string    `json:"job_id"`
+	Description string    `json:"description"`
+	CreatedAt   string    `json:"created_at"`
+	Items       []JobItem `json:"items"`
 }
 
 type activeJobEntry struct {
@@ -73,23 +84,118 @@ func (jc *JobCoordinator) jobPath(jobID string) (string, error) {
 	return jc.Mgr.PathFor("jobs", clean+".json")
 }
 
-// SaveJob atomically persists a job record under BINANCE_MCP_DATA_DIR/jobs/.
+func (jc *JobCoordinator) planPath(jobID string) (string, string, error) {
+	clean := filepath.Base(strings.TrimSpace(jobID))
+	if clean == "" || clean == "." || clean == ".." {
+		return "", "", fmt.Errorf("invalid job_id %q", jobID)
+	}
+	relName := clean + ".plan.json"
+	full, err := jc.Mgr.PathFor("jobs", relName)
+	return full, relName, err
+}
+
+func encodeCompletedBitmap(items []JobItem) (string, map[int]string) {
+	if len(items) == 0 {
+		return "", nil
+	}
+	bits := make([]byte, (len(items)+7)/8)
+	var failed map[int]string
+	for i, it := range items {
+		if it.Completed {
+			bits[i/8] |= 1 << uint(i%8)
+		}
+		if it.Error != "" {
+			if failed == nil {
+				failed = make(map[int]string)
+			}
+			failed[i] = it.Error
+		}
+	}
+	return base64.StdEncoding.EncodeToString(bits), failed
+}
+
+func applyCompletedBitmap(items []JobItem, b64 string, failed map[int]string) {
+	if b64 != "" {
+		if bits, err := base64.StdEncoding.DecodeString(b64); err == nil {
+			for i := range items {
+				byteIdx := i / 8
+				if byteIdx < len(bits) && (bits[byteIdx]&(1<<uint(i%8))) != 0 {
+					items[i].Completed = true
+				} else {
+					items[i].Completed = false
+				}
+			}
+		}
+	}
+	for i := range items {
+		if failed != nil {
+			items[i].Error = failed[i]
+		} else {
+			items[i].Error = ""
+		}
+	}
+}
+
+// SaveJob atomically persists a compact job state checkpoint under BINANCE_MCP_DATA_DIR/jobs/<job_id>.json
+// while writing the immutable item plan ONCE to <job_id>.plan.json (avoiding 36 MB checkpoint write amplification).
 func (jc *JobCoordinator) SaveJob(job *PrefetchJob) error {
 	path, err := jc.jobPath(job.JobID)
 	if err != nil {
 		return err
 	}
+	planFull, planRel, err := jc.planPath(job.JobID)
+	if err != nil {
+		return err
+	}
 	job.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
 	recomputeCounts(job)
-	raw, err := json.MarshalIndent(job, "", "  ")
+
+	// Write immutable plan file ONCE if it doesn't exist yet and items are populated.
+	if len(job.Items) > 0 {
+		if _, statErr := os.Stat(planFull); os.IsNotExist(statErr) {
+			planDoc := jobPlanFile{
+				JobID:       job.JobID,
+				Description: job.Description,
+				CreatedAt:   job.CreatedAt,
+				Items:       job.Items,
+			}
+			planRaw, mErr := json.Marshal(planDoc)
+			if mErr != nil {
+				return mErr
+			}
+			if wErr := atomicWriteFile(planFull, planRaw); wErr != nil {
+				return wErr
+			}
+		}
+		job.PlanFile = planRel
+	}
+
+	b64, failed := encodeCompletedBitmap(job.Items)
+	compact := PrefetchJob{
+		JobID:              job.JobID,
+		Description:        job.Description,
+		State:              job.State,
+		CreatedAt:          job.CreatedAt,
+		UpdatedAt:          job.UpdatedAt,
+		TotalItems:         job.TotalItems,
+		CompletedItems:     job.CompletedItems,
+		TotalBytes:         job.TotalBytes,
+		CompletedBytes:     job.CompletedBytes,
+		PlanFile:           job.PlanFile,
+		CompletedBitmapB64: b64,
+		FailedItems:        failed,
+		Items:              nil, // Omitted from compact state checkpoint!
+		LastError:          job.LastError,
+	}
+	raw, err := json.Marshal(compact)
 	if err != nil {
 		return err
 	}
 	return atomicWriteFile(path, raw)
 }
 
-// LoadJob reads a persisted prefetch job record from disk.
-func (jc *JobCoordinator) LoadJob(jobID string) (*PrefetchJob, error) {
+// LoadJobSummary reads only the compact job state checkpoint without loading the full item plan file.
+func (jc *JobCoordinator) LoadJobSummary(jobID string) (*PrefetchJob, error) {
 	path, err := jc.jobPath(jobID)
 	if err != nil {
 		return nil, err
@@ -105,7 +211,35 @@ func (jc *JobCoordinator) LoadJob(jobID string) (*PrefetchJob, error) {
 	return &job, nil
 }
 
-// ListJobs summarizes all durable prefetch jobs sorted newest-first.
+// LoadJob reads a persisted prefetch job record from disk, reconstructing Items from .plan.json when split.
+func (jc *JobCoordinator) LoadJob(jobID string) (*PrefetchJob, error) {
+	job, err := jc.LoadJobSummary(jobID)
+	if err != nil {
+		return nil, err
+	}
+	// If Items are not inline and a separate plan file exists, hydrate Items and overlay compact bitmap/failures.
+	if len(job.Items) == 0 && job.TotalItems > 0 {
+		planFile := job.PlanFile
+		if planFile == "" {
+			planFile = filepath.Base(job.JobID) + ".plan.json"
+		}
+		if pPath, pErr := jc.Mgr.PathFor("jobs", filepath.Base(planFile)); pErr == nil {
+			if planRaw, rErr := os.ReadFile(pPath); rErr == nil {
+				var planDoc jobPlanFile
+				if uErr := json.Unmarshal(planRaw, &planDoc); uErr == nil {
+					job.Items = planDoc.Items
+					if job.CompletedBitmapB64 != "" || job.FailedItems != nil {
+						applyCompletedBitmap(job.Items, job.CompletedBitmapB64, job.FailedItems)
+					}
+					recomputeCounts(job)
+				}
+			}
+		}
+	}
+	return job, nil
+}
+
+// ListJobs summarizes all durable prefetch jobs sorted newest-first using compact state checkpoints only.
 func (jc *JobCoordinator) ListJobs() ([]*PrefetchJob, error) {
 	jobsDir, err := jc.Mgr.PathFor("jobs")
 	if err != nil {
@@ -117,11 +251,13 @@ func (jc *JobCoordinator) ListJobs() ([]*PrefetchJob, error) {
 	}
 	var out []*PrefetchJob
 	for _, ent := range entries {
-		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") || strings.Contains(ent.Name(), ".tmp-") {
+		name := ent.Name()
+		if ent.IsDir() || !strings.HasSuffix(name, ".json") || strings.HasSuffix(name, ".plan.json") || strings.Contains(name, ".tmp-") {
 			continue
 		}
-		id := strings.TrimSuffix(ent.Name(), ".json")
-		if j, lErr := jc.LoadJob(id); lErr == nil {
+		id := strings.TrimSuffix(name, ".json")
+		if j, lErr := jc.LoadJobSummary(id); lErr == nil {
+			j.Items = nil
 			out = append(out, j)
 		}
 	}
@@ -129,10 +265,39 @@ func (jc *JobCoordinator) ListJobs() ([]*PrefetchJob, error) {
 	return out, nil
 }
 
+// verifyItemOnDisk returns true only when dest file, declared size, receipt, real SHA-256, and any
+// required post-write derived artifact are all intact on disk.
+func (jc *JobCoordinator) verifyItemOnDisk(item *JobItem) bool {
+	if strings.TrimSpace(item.DestRelPath) == "" && strings.TrimSpace(item.SourceURL) == "" {
+		return true
+	}
+	dest, err := jc.Mgr.PathFor(item.DestRelPath)
+	if err != nil {
+		return false
+	}
+	ok, _ := jc.Mgr.VerifyCachedFile(dest, item.SHA256, item.SizeBytes)
+	if !ok {
+		return false
+	}
+	if item.PostWriteRelPath != "" && len(item.PostWriteContent) > 0 {
+		pwPath, pwErr := jc.Mgr.PathFor(item.PostWriteRelPath)
+		if pwErr != nil {
+			return false
+		}
+		if st, sErr := os.Stat(pwPath); sErr != nil || st.IsDir() {
+			return false
+		}
+	}
+	return true
+}
+
 // StartOrResume creates (if new) or resumes an interrupted/cancelled job asynchronously.
+// On resume, every previously completed item is re-verified against disk (file, size, SHA-256, receipt,
+// and derived post-write file); missing or corrupted items are re-queued under the same job_id.
 func (jc *JobCoordinator) StartOrResume(description string, items []JobItem, existingJobID string) (*PrefetchJob, error) {
 	var job *PrefetchJob
-	if existingJobID != "" {
+	isResume := existingJobID != ""
+	if isResume {
 		loaded, err := jc.LoadJob(existingJobID)
 		if err != nil {
 			return nil, fmt.Errorf("load job %s for resume: %w", existingJobID, err)
@@ -154,10 +319,19 @@ func (jc *JobCoordinator) StartOrResume(description string, items []JobItem, exi
 	jc.mu.Lock()
 	if _, already := jc.active[job.JobID]; already {
 		jc.mu.Unlock()
-		if snap, err := jc.LoadJob(job.JobID); err == nil {
+		if snap, err := jc.LoadJobSummary(job.JobID); err == nil {
 			return snap, nil
 		}
-		return clonePrefetchJob(job), nil
+		return clonePrefetchJobSummary(job), nil
+	}
+	// Re-verify all items marked Completed against current disk state so deleted/corrupted files are re-queued.
+	if isResume {
+		for i := range job.Items {
+			if job.Items[i].Completed && !jc.verifyItemOnDisk(&job.Items[i]) {
+				job.Items[i].Completed = false
+				job.Items[i].Error = ""
+			}
+		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -171,11 +345,27 @@ func (jc *JobCoordinator) StartOrResume(description string, items []JobItem, exi
 		close(done)
 		return nil, err
 	}
-	snapshot := clonePrefetchJob(job)
+	var snapshot *PrefetchJob
+	if len(job.Items) <= 64 {
+		snapshot = clonePrefetchJob(job)
+	} else {
+		snapshot = clonePrefetchJobSummary(job)
+	}
 	jc.mu.Unlock()
 
 	go jc.runWorker(ctx, job, done)
 	return snapshot, nil
+}
+
+func clonePrefetchJobSummary(job *PrefetchJob) *PrefetchJob {
+	if job == nil {
+		return nil
+	}
+	cp := *job
+	cp.Items = nil
+	cp.CompletedBitmapB64 = ""
+	cp.FailedItems = nil
+	return &cp
 }
 
 func clonePrefetchJob(job *PrefetchJob) *PrefetchJob {
@@ -205,7 +395,9 @@ func (jc *JobCoordinator) Cancel(jobID string) (*PrefetchJob, error) {
 	}
 	if job.State == "running" || job.State == "queued" {
 		job.State = "cancelled"
-		_ = jc.SaveJob(job)
+		if sErr := jc.SaveJob(job); sErr != nil {
+			return nil, fmt.Errorf("persist cancelled state for %s: %w", jobID, sErr)
+		}
 	}
 	return job, nil
 }
@@ -220,37 +412,66 @@ func (jc *JobCoordinator) runWorker(ctx context.Context, job *PrefetchJob, done 
 
 	lastFlush := time.Now()
 	dirtyCount := 0
-	flushJob := func(force bool) {
+	flushJob := func(force bool) error {
 		if force || dirtyCount >= 25 || time.Since(lastFlush) >= 250*time.Millisecond {
-			_ = jc.SaveJob(job)
+			err := jc.SaveJob(job)
 			dirtyCount = 0
 			lastFlush = time.Now()
+			return err
 		}
+		return nil
 	}
 
 	for i := range job.Items {
 		if ctx.Err() != nil {
 			job.State = "cancelled"
-			flushJob(true)
+			_ = flushJob(true)
 			return
 		}
 		item := &job.Items[i]
 		if item.Completed {
-			continue
+			// Double-check on-disk integrity before skipping a previously completed item.
+			if jc.verifyItemOnDisk(item) {
+				continue
+			}
+			item.Completed = false
+			item.Error = ""
 		}
-		// Skip already locally cached files without redoing work across resume.
+		// Skip already locally cached & verified files without redoing network transfer.
 		if dest, err := jc.Mgr.PathFor(item.DestRelPath); err == nil {
-			if rec, ok := LoadReceipt(dest); ok && (item.SHA256 == "" || strings.EqualFold(rec.SHA256, item.SHA256)) {
+			if ok, _ := jc.Mgr.VerifyCachedFile(dest, item.SHA256, item.SizeBytes); ok {
 				if item.PostWriteRelPath != "" && len(item.PostWriteContent) > 0 {
-					if pwPath, pwErr := jc.Mgr.PathFor(item.PostWriteRelPath); pwErr == nil {
-						_ = os.MkdirAll(filepath.Dir(pwPath), 0o755)
-						_ = os.WriteFile(pwPath, item.PostWriteContent, 0o644)
+					pwPath, pwErr := jc.Mgr.PathFor(item.PostWriteRelPath)
+					if pwErr != nil {
+						item.Error = pwErr.Error()
+						job.State = "failed"
+						job.LastError = pwErr.Error()
+						_ = flushJob(true)
+						return
+					}
+					if mErr := os.MkdirAll(filepath.Dir(pwPath), 0o755); mErr != nil {
+						item.Error = mErr.Error()
+						job.State = "failed"
+						job.LastError = mErr.Error()
+						_ = flushJob(true)
+						return
+					}
+					if wErr := atomicWriteFile(pwPath, item.PostWriteContent); wErr != nil {
+						item.Error = wErr.Error()
+						job.State = "failed"
+						job.LastError = wErr.Error()
+						_ = flushJob(true)
+						return
 					}
 				}
 				item.Completed = true
 				item.Error = ""
 				dirtyCount++
-				flushJob(false)
+				if fErr := flushJob(false); fErr != nil {
+					job.State = "failed"
+					job.LastError = fmt.Sprintf("checkpoint save failed: %v", fErr)
+					return
+				}
 				continue
 			}
 		}
@@ -261,33 +482,59 @@ func (jc *JobCoordinator) runWorker(ctx context.Context, job *PrefetchJob, done 
 			FallbackURL:    item.FallbackURL,
 			ExpectedSHA256: item.SHA256,
 			ExpectedBytes:  item.SizeBytes,
+			ForceRefresh:   true,
 		})
 		if err != nil {
 			if ctx.Err() != nil {
 				job.State = "cancelled"
-				flushJob(true)
+				_ = flushJob(true)
 				return
 			}
 			item.Error = err.Error()
 			job.State = "failed"
 			job.LastError = err.Error()
-			flushJob(true)
+			_ = flushJob(true)
 			return
 		}
 		if item.PostWriteRelPath != "" && len(item.PostWriteContent) > 0 {
-			if pwPath, pwErr := jc.Mgr.PathFor(item.PostWriteRelPath); pwErr == nil {
-				_ = os.MkdirAll(filepath.Dir(pwPath), 0o755)
-				_ = os.WriteFile(pwPath, item.PostWriteContent, 0o644)
+			pwPath, pwErr := jc.Mgr.PathFor(item.PostWriteRelPath)
+			if pwErr != nil {
+				item.Error = pwErr.Error()
+				job.State = "failed"
+				job.LastError = pwErr.Error()
+				_ = flushJob(true)
+				return
+			}
+			if mErr := os.MkdirAll(filepath.Dir(pwPath), 0o755); mErr != nil {
+				item.Error = mErr.Error()
+				job.State = "failed"
+				job.LastError = mErr.Error()
+				_ = flushJob(true)
+				return
+			}
+			if wErr := atomicWriteFile(pwPath, item.PostWriteContent); wErr != nil {
+				item.Error = wErr.Error()
+				job.State = "failed"
+				job.LastError = wErr.Error()
+				_ = flushJob(true)
+				return
 			}
 		}
 		item.Completed = true
 		item.Error = ""
 		dirtyCount++
-		flushJob(false)
+		if fErr := flushJob(false); fErr != nil {
+			job.State = "failed"
+			job.LastError = fmt.Sprintf("checkpoint save failed: %v", fErr)
+			return
+		}
 	}
 	job.State = "completed"
 	job.LastError = ""
-	flushJob(true)
+	if fErr := flushJob(true); fErr != nil {
+		job.State = "failed"
+		job.LastError = fmt.Sprintf("final checkpoint save failed: %v", fErr)
+	}
 }
 
 func recomputeCounts(job *PrefetchJob) {

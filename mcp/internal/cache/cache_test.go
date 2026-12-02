@@ -463,3 +463,156 @@ func TestM6P19_StartOrResumeSnapshotHasNoRaceAndSupportsCancelResume(t *testing.
 		time.Sleep(20 * time.Millisecond)
 	}
 }
+
+func TestDoc21_ResumeReverifiesDeletedAndCorruptedFilesCompactCheckpointAndHTMLStrip(t *testing.T) {
+	// 1. HTML stripping & query-string redaction in HTTPError.Error()
+	httpErr := &HTTPError{
+		StatusCode:  403,
+		URL:         "https://export.example.com/export/snapshots/usdm/p/partition.json?token=secret123",
+		BodySnippet: "<html>\r\n<head><title>403 Forbidden</title></head>\r\n<body><center><h1>403 Forbidden</h1></center><hr><center>nginx</center></body>\r\n</html>",
+	}
+	errStr := httpErr.Error()
+	if strings.Contains(errStr, "<html") || strings.Contains(errStr, "secret123") || !strings.Contains(errStr, "403 Forbidden") {
+		t.Fatalf("unexpected sanitized HTTPError: %q", errStr)
+	}
+
+	// 2. Resume re-verification: delete item 1 + receipt after cancel, corrupt item 1 same-length, verify resume re-fetches!
+	p1 := []byte("real-chunk-payload-one-abcdef")
+	p2 := []byte("real-chunk-payload-two-123456")
+	var hits1, hits2 int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/c1":
+			atomic.AddInt32(&hits1, 1)
+			_, _ = w.Write(p1)
+		case "/c2":
+			atomic.AddInt32(&hits2, 1)
+			time.Sleep(180 * time.Millisecond)
+			_, _ = w.Write(p2)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	mgr := NewManager(dir, srv.Client(), 1, 0, nil)
+	jobs := NewJobCoordinator(mgr)
+	items := []JobItem{
+		{
+			ItemID:      "c1:raw",
+			DestRelPath: "recorder/storage/s1/c1.bmdr.zst",
+			SourceURL:   srv.URL + "/c1",
+			SHA256:      shaHex(p1),
+			SizeBytes:   int64(len(p1)),
+		},
+		{
+			ItemID:      "c2:raw",
+			DestRelPath: "recorder/storage/s1/c2.bmdr.zst",
+			SourceURL:   srv.URL + "/c2",
+			SHA256:      shaHex(p2),
+			SizeBytes:   int64(len(p2)),
+		},
+	}
+	job, err := jobs.StartOrResume("doc21 resume test", items, "")
+	if err != nil {
+		t.Fatalf("StartOrResume: %v", err)
+	}
+	// Wait until c1 finishes and c2 is in flight
+	deadline := time.Now().Add(2 * time.Second)
+	for atomic.LoadInt32(&hits2) == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancelled, err := jobs.Cancel(job.JobID)
+	if err != nil || cancelled.State != "cancelled" || cancelled.CompletedItems != 1 {
+		t.Fatalf("expected cancelled 1/2, got state=%s completed=%d err=%v", cancelled.State, cancelled.CompletedItems, err)
+	}
+
+	// Delete item 1 file AND its receipt from disk before resuming!
+	c1Path, _ := mgr.PathFor(items[0].DestRelPath)
+	_ = os.Remove(c1Path)
+	_ = os.Remove(c1Path + ".receipt.json")
+
+	// Resume same job_id: MUST detect c1 is missing, re-download c1, AND finish c2!
+	if _, err := jobs.StartOrResume("", nil, job.JobID); err != nil {
+		t.Fatalf("resume after delete: %v", err)
+	}
+	deadline = time.Now().Add(4 * time.Second)
+	for {
+		loaded, lErr := jobs.LoadJobSummary(job.JobID)
+		if lErr == nil && loaded.State == "completed" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected resumed job to complete")
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if atomic.LoadInt32(&hits1) < 2 {
+		t.Fatalf("expected deleted item 1 to be re-downloaded on resume, got hits1=%d", atomic.LoadInt32(&hits1))
+	}
+	if ok, reason := mgr.VerifyCachedFile(c1Path, shaHex(p1), int64(len(p1))); !ok {
+		t.Fatalf("expected c1 intact on disk after resume, got reason=%s", reason)
+	}
+	c2Path, _ := mgr.PathFor(items[1].DestRelPath)
+	if ok, reason := mgr.VerifyCachedFile(c2Path, shaHex(p2), int64(len(p2))); !ok {
+		t.Fatalf("expected c2 intact on disk after resume, got reason=%s", reason)
+	}
+
+	// Now corrupt c1 with same-length garbage while keeping receipt, and resume again -> MUST repair c1!
+	tampered := []byte(strings.Repeat("X", len(p1)))
+	if err := os.WriteFile(c1Path, tampered, 0o644); err != nil {
+		t.Fatalf("tamper c1: %v", err)
+	}
+	if _, err := jobs.StartOrResume("", nil, job.JobID); err != nil {
+		t.Fatalf("resume after tamper: %v", err)
+	}
+	deadline = time.Now().Add(4 * time.Second)
+	for {
+		loaded, lErr := jobs.LoadJobSummary(job.JobID)
+		if lErr == nil && loaded.State == "completed" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected tamper-repair resume to complete")
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if ok, reason := mgr.VerifyCachedFile(c1Path, shaHex(p1), int64(len(p1))); !ok {
+		t.Fatalf("expected c1 repaired after same-length corruption, got reason=%s", reason)
+	}
+
+	// 3. Compact checkpoint size test for 42,903 items (< 32 KiB checkpoint vs old 36.6 MB!)
+	bigItems := make([]JobItem, 42903)
+	for i := range bigItems {
+		bigItems[i] = JobItem{
+			ItemID:      fmt.Sprintf("chunk-%05d:raw", i),
+			DestRelPath: fmt.Sprintf("recorder/storage/s1/raw/chunk-%05d.bmdr.zst", i),
+			SourceURL:   fmt.Sprintf("https://example.invalid/archive/s1/raw/chunk-%05d.bmdr.zst", i),
+			SizeBytes:   320000,
+			Completed:   i%2 == 0,
+		}
+	}
+	bigJob := &PrefetchJob{
+		JobID:       "job-42903-compact-test",
+		Description: "7d1h compact checkpoint test",
+		State:       "running",
+		CreatedAt:   time.Now().UTC().Format(time.RFC3339Nano),
+		Items:       bigItems,
+	}
+	if err := jobs.SaveJob(bigJob); err != nil {
+		t.Fatalf("SaveJob 42903: %v", err)
+	}
+	chkPath, _ := jobs.jobPath(bigJob.JobID)
+	st, err := os.Stat(chkPath)
+	if err != nil {
+		t.Fatalf("stat compact checkpoint: %v", err)
+	}
+	if st.Size() >= 32*1024 {
+		t.Fatalf("expected compact checkpoint < 32 KiB for 42,903 items, got %d bytes", st.Size())
+	}
+	sum, err := jobs.LoadJobSummary(bigJob.JobID)
+	if err != nil || sum.TotalItems != 42903 || sum.CompletedItems != 21452 {
+		t.Fatalf("unexpected compact summary: %+v err=%v", sum, err)
+	}
+}

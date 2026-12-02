@@ -2282,6 +2282,23 @@ func summarizeJob(job *cache.PrefetchJob, includeItems bool) map[string]any {
 	return m
 }
 
+func budgetedJobSummary(cfg *config.Config, job *cache.PrefetchJob) (map[string]any, bool) {
+	if job == nil {
+		return nil, false
+	}
+	budget := cfg.ResponseBudgetBytes
+	if budget <= 0 {
+		budget = 64 * 1024
+	}
+	if len(job.Items) > 0 && len(job.Items) <= 64 {
+		full := summarizeJob(job, true)
+		if raw, err := json.Marshal(full); err == nil && len(raw) <= budget-1024 {
+			return full, false
+		}
+	}
+	return summarizeJob(job, false), true
+}
+
 func summarizeJobList(jobs []*cache.PrefetchJob, includeItems bool) []map[string]any {
 	out := make([]map[string]any, 0, len(jobs))
 	for _, j := range jobs {
@@ -2324,25 +2341,32 @@ func (s *Server) handleManageLocalCache(ctx context.Context, _ *mcp.CallToolRequ
 
 	case "jobs":
 		if in.JobID != "" {
-			job, err := s.Jobs.LoadJob(in.JobID)
-			if err != nil {
-				return nil, nil, err
-			}
-			budget := s.Cfg.ResponseBudgetBytes
-			if budget <= 0 {
-				budget = 64 * 1024
-			}
-			fullPayload := map[string]any{"action": "jobs", "job": job}
 			if !in.IncludeItems {
-				if raw, mErr := json.Marshal(fullPayload); mErr == nil && len(raw) <= budget-1024 {
-					return nil, fullPayload, nil
+				job, err := s.Jobs.LoadJobSummary(in.JobID)
+				if err != nil {
+					return nil, nil, err
+				}
+				if job.TotalItems > 0 && job.TotalItems <= 64 {
+					if full, lErr := s.Jobs.LoadJob(in.JobID); lErr == nil {
+						jobMap, omitted := budgetedJobSummary(s.Cfg, full)
+						return nil, map[string]any{
+							"action":        "jobs",
+							"job":           jobMap,
+							"items_omitted": omitted,
+							"items_count":   full.TotalItems,
+						}, nil
+					}
 				}
 				return nil, map[string]any{
 					"action":        "jobs",
 					"job":           summarizeJob(job, false),
 					"items_omitted": true,
-					"items_count":   len(job.Items),
+					"items_count":   job.TotalItems,
 				}, nil
+			}
+			job, err := s.Jobs.LoadJob(in.JobID)
+			if err != nil {
+				return nil, nil, err
 			}
 			itemRows := make([]map[string]any, 0, len(job.Items))
 			for _, it := range job.Items {
@@ -2370,7 +2394,7 @@ func (s *Server) handleManageLocalCache(ctx context.Context, _ *mcp.CallToolRequ
 		if err != nil {
 			return nil, nil, err
 		}
-		jobSummaries := summarizeJobList(jobs, in.IncludeItems)
+		jobSummaries := summarizeJobList(jobs, false)
 		budgeted, bErr := applyResponseBudget(s.Cfg, "cache_jobs", map[string]any{"action": "jobs"}, "jobs", jobSummaries, false, "jsonl", 50)
 		if bErr != nil {
 			return nil, nil, bErr
@@ -2385,7 +2409,12 @@ func (s *Server) handleManageLocalCache(ctx context.Context, _ *mcp.CallToolRequ
 		if err != nil {
 			return nil, nil, err
 		}
-		return nil, map[string]any{"action": "cancel", "job": job}, nil
+		return nil, map[string]any{
+			"action":        "cancel",
+			"job":           summarizeJob(job, false),
+			"items_omitted": true,
+			"items_count":   job.TotalItems,
+		}, nil
 
 	case "resume":
 		if in.JobID == "" {
@@ -2399,7 +2428,12 @@ func (s *Server) handleManageLocalCache(ctx context.Context, _ *mcp.CallToolRequ
 		if err != nil {
 			return nil, nil, err
 		}
-		return nil, map[string]any{"action": "resume", "job": job}, nil
+		return nil, map[string]any{
+			"action":        "resume",
+			"job":           summarizeJob(job, false),
+			"items_omitted": true,
+			"items_count":   job.TotalItems,
+		}, nil
 
 	case "estimate", "prefetch":
 		sourcePref := strings.ToLower(strings.TrimSpace(in.Source))
@@ -2523,12 +2557,15 @@ func (s *Server) handleManageLocalCache(ctx context.Context, _ *mcp.CallToolRequ
 			if err != nil {
 				return nil, nil, err
 			}
+			jobMap, omitted := budgetedJobSummary(s.Cfg, job)
 			resMap := map[string]any{
 				"action":           "prefetch",
 				"source":           "binance_vision",
 				"archives_planned": len(items),
 				"has_more":         truncated,
-				"job":              job,
+				"job":              jobMap,
+				"items_omitted":    omitted,
+				"items_count":      job.TotalItems,
 			}
 			if truncated && nextStartNS > 0 {
 				resMap["next_start_utc_ns"] = strconv.FormatInt(nextStartNS, 10)
@@ -2539,15 +2576,6 @@ func (s *Server) handleManageLocalCache(ctx context.Context, _ *mcp.CallToolRequ
 		m := binance.NormalizeMarket(in.Market)
 		if m != binance.MarketSpot && m != binance.MarketUSDM {
 			return nil, nil, fmt.Errorf("Recorder estimate/prefetch requires market=spot or market=usdm (got %q)", in.Market)
-		}
-		snap, err := s.Recorder.SyncSnapshotWithOptions(ctx, in.RevisionID, in.Offline, recorder.SyncOptions{
-			Market:             string(m),
-			StartUTCNS:         startNS,
-			EndUTCNS:           endNS,
-			PreferExchangeTime: false,
-		})
-		if err != nil {
-			return nil, nil, err
 		}
 		hasDiffDepth := len(in.Streams) == 0
 		var nonDepthStreams []string
@@ -2561,6 +2589,16 @@ func (s *Server) handleManageLocalCache(ctx context.Context, _ *mcp.CallToolRequ
 			} else if trimmed != "rest_observations" {
 				nonDepthStreams = append(nonDepthStreams, trimmed)
 			}
+		}
+		snap, err := s.Recorder.SyncSnapshotWithOptions(ctx, in.RevisionID, in.Offline, recorder.SyncOptions{
+			Market:                   string(m),
+			StartUTCNS:               startNS,
+			EndUTCNS:                 endNS,
+			PreferExchangeTime:       false,
+			IncludePrecedingBaseline: in.IncludeBaseline && hasDiffDepth,
+		})
+		if err != nil {
+			return nil, nil, err
 		}
 		var plan *recorder.QueryPlan
 		if in.IncludeBaseline && hasDiffDepth {
@@ -2650,6 +2688,7 @@ func (s *Server) handleManageLocalCache(ctx context.Context, _ *mcp.CallToolRequ
 		if err != nil {
 			return nil, nil, err
 		}
+		jobMap, omitted := budgetedJobSummary(s.Cfg, job)
 		out := map[string]any{
 			"action":               "prefetch",
 			"source":               "recorder",
@@ -2658,7 +2697,9 @@ func (s *Server) handleManageLocalCache(ctx context.Context, _ *mcp.CallToolRequ
 			"warmup_confirmed":     warmupConfirmed,
 			"note":                 "Recorder raw chunk estimate/prefetch selects chunks by receive_time_utc metadata.",
 			"estimate":             planSummaryMap(plan),
-			"job":                  job,
+			"job":                  jobMap,
+			"items_omitted":        omitted,
+			"items_count":          job.TotalItems,
 		}
 		if warmupNote != "" {
 			out["warmup_note"] = warmupNote

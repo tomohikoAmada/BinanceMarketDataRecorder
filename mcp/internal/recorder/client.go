@@ -44,14 +44,18 @@ type ArtifactRef struct {
 
 // PartitionManifest describes one exported partition (cold or hot).
 type PartitionManifest struct {
-	Market             string                 `json:"market"`
-	PartitionID        string                 `json:"partition_id"`
-	State              string                 `json:"state,omitempty"`
-	IsCold             bool                   `json:"is_cold,omitempty"`
-	SnapshotRelDir     string                 `json:"snapshot_rel_dir,omitempty"`
-	SourcePartitionDir string                 `json:"source_partition_root,omitempty"`
-	Counts             map[string]int         `json:"counts"`
-	Files              map[string]ArtifactRef `json:"files"`
+	Market                    string                 `json:"market"`
+	PartitionID               string                 `json:"partition_id"`
+	State                     string                 `json:"state,omitempty"`
+	IsCold                    bool                   `json:"is_cold,omitempty"`
+	SnapshotRelDir            string                 `json:"snapshot_rel_dir,omitempty"`
+	SourcePartitionDir        string                 `json:"source_partition_root,omitempty"`
+	Counts                    map[string]int         `json:"counts"`
+	Files                     map[string]ArtifactRef `json:"files"`
+	ReceiveTimeUTCRangeNS     *TimeRangeNS           `json:"receive_time_utc_range_ns,omitempty"`
+	ReceiveTimeRangeComplete  *bool                  `json:"receive_time_range_complete,omitempty"`
+	ExchangeTimeUTCRangeNS    *TimeRangeNS           `json:"exchange_time_utc_range_ns,omitempty"`
+	ExchangeTimeRangeComplete *bool                  `json:"exchange_time_range_complete,omitempty"`
 }
 
 // ExportManifest models export/revisions/<revision_id>/manifest.json.
@@ -84,6 +88,7 @@ type ChunkEntry struct {
 	ExternalManifestRelPath    *string                `json:"external_manifest_relative_path"`
 	ArchiveURLPath             *string                `json:"archive_url_path"`
 	ManifestURLPath            *string                `json:"manifest_url_path"`
+	ManifestBytes              *int64                 `json:"manifest_bytes,omitempty"`
 	StoredBytes                *int64                 `json:"stored_bytes"`
 	StoredSHA256               *string                `json:"stored_sha256"`
 	UncompressedBytes          *int64                 `json:"uncompressed_bytes"`
@@ -291,10 +296,11 @@ type LoadedPartition struct {
 
 // SyncOptions scopes metadata syncing to the needed market and time window while deferring large catalogs.
 type SyncOptions struct {
-	Market             string
-	StartUTCNS         int64
-	EndUTCNS           int64
-	PreferExchangeTime bool
+	Market                   string
+	StartUTCNS               int64
+	EndUTCNS                 int64
+	PreferExchangeTime       bool
+	IncludePrecedingBaseline bool
 }
 
 // OrderbookBaselineHint passes resolved Stage 1 depth_snapshot metadata into Stage 2 diff_depth planning.
@@ -555,6 +561,9 @@ func (c *Client) SyncSnapshotWithOptions(ctx context.Context, revisionID string,
 		if targetMarket != "" && strings.ToLower(strings.TrimSpace(part.Market)) != targetMarket {
 			continue
 		}
+		if c.canPrunePartitionBeforeIO(part, opts) {
+			continue
+		}
 		loaded, err := c.ensurePartitionMetadata(ctx, part, offline, opts)
 		if err != nil {
 			return nil, fmt.Errorf("partition %s/%s: %w", part.Market, part.PartitionID, err)
@@ -568,6 +577,78 @@ func (c *Client) SyncSnapshotWithOptions(ctx context.Context, revisionID string,
 		return out.Partitions[i].Manifest.PartitionID < out.Partitions[j].Manifest.PartitionID
 	})
 	return out, nil
+}
+
+func (c *Client) canPrunePartitionBeforeIO(part PartitionManifest, opts SyncOptions) bool {
+	if opts.StartUTCNS <= 0 && opts.EndUTCNS <= 0 {
+		return false
+	}
+	if opts.PreferExchangeTime {
+		if part.ExchangeTimeUTCRangeNS == nil || part.ExchangeTimeRangeComplete == nil || !*part.ExchangeTimeRangeComplete {
+			return false
+		}
+		eMin := part.ExchangeTimeUTCRangeNS.Min
+		eMax := part.ExchangeTimeUTCRangeNS.Max
+		if eMin <= 0 || eMax <= 0 {
+			return false
+		}
+		if opts.EndUTCNS > 0 && eMin >= opts.EndUTCNS {
+			return true
+		}
+		if opts.StartUTCNS > 0 && !opts.IncludePrecedingBaseline && eMax < opts.StartUTCNS {
+			return true
+		}
+		return false
+	}
+
+	// Receive-time window pruning: use manifest authoritative envelope if complete, or verified local partition.json.
+	var pMin, pMax int64
+	haveComplete := false
+	if part.ReceiveTimeUTCRangeNS != nil && part.ReceiveTimeUTCRangeNS.Min > 0 && part.ReceiveTimeUTCRangeNS.Max > 0 {
+		// Manifest bounds are authoritative when ReceiveTimeRangeComplete is true (or nil for legacy complete partitions with pending==0).
+		if part.ReceiveTimeRangeComplete != nil {
+			haveComplete = *part.ReceiveTimeRangeComplete
+		} else if part.Counts["pending"] == 0 && part.IsCold {
+			haveComplete = true
+		}
+		if haveComplete {
+			pMin = part.ReceiveTimeUTCRangeNS.Min
+			pMax = part.ReceiveTimeUTCRangeNS.Max
+		} else if opts.EndUTCNS > 0 && part.ReceiveTimeUTCRangeNS.Min >= opts.EndUTCNS {
+			// Even for an open/pending hot partition, its first recorded receive timestamp is monotonic lower bound!
+			return true
+		}
+	} else {
+		// Legacy manifest without partition envelope: check if partition.json is already locally cached with matching SHA (zero HTTP!).
+		if localPath, ref, ok, err := c.partitionArtifactDest(part, "partition_json"); err == nil && ok {
+			if isReceiptMatching(localPath, ref.SHA256) {
+				if raw, rErr := os.ReadFile(localPath); rErr == nil {
+					var pm PartitionMetadata
+					if json.Unmarshal(raw, &pm) == nil && pm.ReceiveTimeUTCRangeNS.Min > 0 {
+						pMin = pm.ReceiveTimeUTCRangeNS.Min
+						pMax = pm.ReceiveTimeUTCRangeNS.Max
+						if opts.EndUTCNS > 0 && pMin >= opts.EndUTCNS {
+							return true
+						}
+						if pm.State == "closed" && pMax > 0 && part.Counts["pending"] == 0 {
+							haveComplete = true
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if !haveComplete || pMin <= 0 || pMax <= 0 {
+		return false
+	}
+	if opts.EndUTCNS > 0 && pMin >= opts.EndUTCNS {
+		return true
+	}
+	if opts.StartUTCNS > 0 && !opts.IncludePrecedingBaseline && pMax < opts.StartUTCNS {
+		return true
+	}
+	return false
 }
 
 func (c *Client) partitionArtifactDest(part PartitionManifest, name string) (string, ArtifactRef, bool, error) {
@@ -1975,11 +2056,16 @@ func (c *Client) BuildPrefetchJobItems(plan *QueryPlan) []cache.JobItem {
 			},
 			Completed: pc.RawCached,
 		})
+		var manBytes int64
+		if ch.ManifestBytes != nil {
+			manBytes = *ch.ManifestBytes
+		}
 		items = append(items, cache.JobItem{
 			ItemID:      ch.ChunkID + ":manifest",
 			DestRelPath: manRel,
 			SourceURL:   priMan,
 			FallbackURL: secMan,
+			SizeBytes:   manBytes,
 			Key: cache.CacheKey{
 				Source:         "recorder_archive_manifest",
 				Market:         ch.Market,

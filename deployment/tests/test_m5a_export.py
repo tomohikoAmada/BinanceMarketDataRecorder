@@ -797,3 +797,114 @@ def test_m7b_immutable_snapshots_equal_len_wal_and_4table_cpp_catalog(tmp_path: 
     with sqlite3.connect(snap2_dir / "catalog/catalog.sqlite") as s2:
         assert s2.execute("SELECT record_count FROM chunks WHERE chunk_id='c1'").fetchone()[0] == 2
 
+
+def test_publish_export_parent_dir_perms_time_envelope_and_http_verify_gate(tmp_path: Path) -> None:
+    import os
+    import stat
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    active_spot = tmp_path / "active/spot"
+    part = _create_partition(
+        active_spot,
+        name="2026-11-23-part1",
+        partition_id="2026-11-23-part1",
+        state="open",
+        start_ns=1_795_409_704_970_570_493,
+        end_ns=1_795_478_399_999_999_999,
+        is_cold=False,
+    )
+    export_root = tmp_path / "mcp-export"
+    roots_cfg, cold_cfg, archive_cfg, legacy_cfg = _write_configs(
+        tmp_path,
+        roots={"spot": str(active_spot)},
+        cold_roots={},
+        archive_targets={},
+    )
+    configs = publish_mcp_export.discover_market_configs(
+        roots_config=roots_cfg,
+        metadata_roots_config=cold_cfg,
+        archive_targets_config=archive_cfg,
+        legacy_roots_config=legacy_cfg,
+    )
+
+    # Local nginx-like HTTP stub serving export_root under /export/
+    deny_urls: set[str] = set()
+
+    class ExportStubHandler(BaseHTTPRequestHandler):
+        def do_HEAD(self) -> None:
+            rel = self.path.lstrip("/")
+            if rel in deny_urls:
+                self.send_response(403)
+                self.end_headers()
+                return
+            if rel.startswith("export/"):
+                fpath = export_root / rel.removeprefix("export/")
+                if fpath.is_file():
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(fpath.stat().st_size))
+                    self.end_headers()
+                    return
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, *args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), ExportStubHandler)
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    base_url = f"http://127.0.0.1:{server.server_port}"
+
+    old_umask = os.umask(0o027)
+    try:
+        # 1. Under UMask=0027, publish with grant_read_user + HTTP verify succeeds & sets parent dir 0755!
+        r1 = publish_mcp_export.publish_export(
+            export_root=export_root,
+            configs=configs,
+            retain_revisions=2,
+            grant_read_user="nobody",
+            http_verify_base_url=base_url,
+        )
+        assert r1["http_verify"]["ok"] >= 5
+        m1 = json.loads((export_root / r1["manifest_rel_path"]).read_text("utf-8"))
+        p1 = m1["partitions"][0]
+        assert p1["receive_time_utc_range_ns"] == {
+            "min": 1_795_409_704_970_570_493,
+            "max": 1_795_478_399_999_999_999,
+        }
+        # Partition parent dir MUST be traversable by others (0o755) despite UMask=0027!
+        part_parent = (export_root / p1["snapshot_rel_dir"]).parent
+        assert (stat.S_IMODE(part_parent.stat().st_mode) & stat.S_IXOTH) != 0
+
+        # 2. Negative test: simulate 403 on partition.json -> MUST fail & NOT switch latest.json!
+        # Deny all partition.json requests for next publish
+        class Deny403Handler(ExportStubHandler):
+            def do_HEAD(self) -> None:
+                if self.path.endswith("/partition.json"):
+                    self.send_response(403)
+                    self.end_headers()
+                    return
+                super().do_HEAD()
+
+        server2 = ThreadingHTTPServer(("127.0.0.1", 0), Deny403Handler)
+        t2 = threading.Thread(target=server2.serve_forever, daemon=True)
+        t2.start()
+        try:
+            with pytest.raises(PermissionError, match="latest.json NOT switched"):
+                publish_mcp_export.publish_export(
+                    export_root=export_root,
+                    configs=configs,
+                    retain_revisions=2,
+                    grant_read_user="nobody",
+                    http_verify_base_url=f"http://127.0.0.1:{server2.server_port}",
+                )
+            # latest.json MUST still point to r1!
+            latest_after = json.loads((export_root / "latest.json").read_text("utf-8"))
+            assert latest_after["revision_id"] == r1["revision_id"]
+        finally:
+            server2.shutdown()
+    finally:
+        os.umask(old_umask)
+        server.shutdown()
+
+

@@ -702,8 +702,86 @@ type HTTPError struct {
 	BodySnippet string
 }
 
+func sanitizeURLForError(rawURL string) string {
+	s := strings.TrimSpace(rawURL)
+	if idx := strings.IndexByte(s, '?'); idx >= 0 {
+		s = s[:idx]
+	}
+	if idx := strings.IndexByte(s, '#'); idx >= 0 {
+		s = s[:idx]
+	}
+	return s
+}
+
+func sanitizeHTTPBodySnippet(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	lower := strings.ToLower(s)
+	if strings.Contains(lower, "<html") || strings.Contains(lower, "<!doctype") || strings.Contains(lower, "<body") || strings.Contains(lower, "<head") {
+		if tStart := strings.Index(lower, "<title>"); tStart >= 0 {
+			rest := s[tStart+7:]
+			restLower := lower[tStart+7:]
+			if tEnd := strings.Index(restLower, "</title>"); tEnd >= 0 {
+				title := strings.TrimSpace(rest[:tEnd])
+				if title != "" {
+					return title
+				}
+			}
+		}
+		return ""
+	}
+	s = strings.Join(strings.Fields(s), " ")
+	if len(s) > 160 {
+		s = s[:160] + "..."
+	}
+	return s
+}
+
 func (e *HTTPError) Error() string {
-	return fmt.Sprintf("HTTP %d from %s: %s", e.StatusCode, e.URL, strings.TrimSpace(e.BodySnippet))
+	cleanURL := sanitizeURLForError(e.URL)
+	cleanBody := sanitizeHTTPBodySnippet(e.BodySnippet)
+	if cleanBody == "" {
+		return fmt.Sprintf("HTTP %d from %s", e.StatusCode, cleanURL)
+	}
+	return fmt.Sprintf("HTTP %d from %s: %s", e.StatusCode, cleanURL, cleanBody)
+}
+
+// VerifyCachedFile strictly verifies on-disk file existence, declared size, .receipt.json presence,
+// and real SHA-256 digest (catching missing files, missing receipts, and same-length corruption).
+func (m *Manager) VerifyCachedFile(destPath string, expectedSHA256 string, expectedBytes int64) (bool, string) {
+	info, err := os.Stat(destPath)
+	if err != nil || info.IsDir() {
+		return false, "file_missing"
+	}
+	if expectedBytes > 0 && info.Size() != expectedBytes {
+		return false, fmt.Sprintf("size_mismatch: expected %d got %d", expectedBytes, info.Size())
+	}
+	rec, ok := LoadReceipt(destPath)
+	if !ok || rec == nil {
+		return false, "receipt_missing"
+	}
+	if rec.SizeBytes > 0 && rec.SizeBytes != info.Size() {
+		return false, fmt.Sprintf("receipt_size_mismatch: receipt %d disk %d", rec.SizeBytes, info.Size())
+	}
+	if expectedSHA256 != "" && !strings.EqualFold(rec.SHA256, expectedSHA256) {
+		return false, "receipt_sha_mismatch"
+	}
+	actualSHA, actualSize, err := FileSHA256(destPath)
+	if err != nil {
+		return false, "read_error"
+	}
+	if expectedBytes > 0 && actualSize != expectedBytes {
+		return false, fmt.Sprintf("size_mismatch: expected %d got %d", expectedBytes, actualSize)
+	}
+	if expectedSHA256 != "" && !strings.EqualFold(actualSHA, expectedSHA256) {
+		return false, "sha256_mismatch"
+	}
+	if rec.SHA256 != "" && !strings.EqualFold(actualSHA, rec.SHA256) {
+		return false, "disk_vs_receipt_sha_mismatch"
+	}
+	return true, ""
 }
 
 func validContentRange(hdr string, expectedStart int64) (bool, int64) {

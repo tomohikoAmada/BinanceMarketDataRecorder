@@ -858,3 +858,129 @@ func TestM7A_RecomputePlanObjectMetricsWritesBackSlice(t *testing.T) {
 		t.Fatalf("expected PlanAllObjectsCached true after recompute")
 	}
 }
+
+func TestDoc21_PartitionPruningBeforeHTTPSkipsOutOfWindow403AndFailsInWindow403(t *testing.T) {
+	// Window requested: [1000, 2000).
+	// Partition p_in covers [1000, 1999] (in-window, HTTP 200).
+	// Partition p_future covers [5000, 6000] (out-of-window, returns 403 if touched!).
+	// Partition p_past covers [100, 500] (out-of-window, returns 403 if touched!).
+	partJSON := []byte(`{"schema_version":"partition.v1","market":"usdm","partition_id":"p_in","state":"closed","is_cold":true,"receive_time_utc_range_ns":{"min":1000,"max":1999}}`)
+	availJSON := []byte(`{"market":"usdm","partition_id":"p_in","recorded_symbols":["BTCUSDT"],"recorded_streams":["agg_trade"],"gaps":[],"discontinuity_events":[],"quarantined_artifacts":[],"storage_targets":[]}`)
+	chunksJSONL := []byte("")
+	trueVal := true
+	manifest := ExportManifest{
+		SchemaVersion: "mcp-export.v1",
+		RevisionID:    "rev-prune-test",
+		Partitions: []PartitionManifest{
+			{
+				Market:                   "usdm",
+				PartitionID:              "p_past",
+				IsCold:                   true,
+				Counts:                   map[string]int{"ready": 1, "pending": 0},
+				ReceiveTimeUTCRangeNS:    &TimeRangeNS{Min: 100, Max: 500},
+				ReceiveTimeRangeComplete: &trueVal,
+				Files: map[string]ArtifactRef{
+					"partition_json":    {URLPath: "export/snapshots/usdm/p_past/r/partition.json", SHA256: shaHex(partJSON), Bytes: int64(len(partJSON))},
+					"availability_json": {URLPath: "export/snapshots/usdm/p_past/r/availability.json", SHA256: shaHex(availJSON), Bytes: int64(len(availJSON))},
+					"chunks_jsonl":      {URLPath: "export/snapshots/usdm/p_past/r/chunks.jsonl", SHA256: shaHex(chunksJSONL), Bytes: 0},
+					"catalog_sqlite":    {URLPath: "export/snapshots/usdm/p_past/r/catalog.sqlite", SHA256: shaHex(chunksJSONL), Bytes: 0},
+				},
+			},
+			{
+				Market:                   "usdm",
+				PartitionID:              "p_in",
+				IsCold:                   true,
+				Counts:                   map[string]int{"ready": 1, "pending": 0},
+				ReceiveTimeUTCRangeNS:    &TimeRangeNS{Min: 1000, Max: 1999},
+				ReceiveTimeRangeComplete: &trueVal,
+				Files: map[string]ArtifactRef{
+					"partition_json":    {URLPath: "export/snapshots/usdm/p_in/r/partition.json", SHA256: shaHex(partJSON), Bytes: int64(len(partJSON))},
+					"availability_json": {URLPath: "export/snapshots/usdm/p_in/r/availability.json", SHA256: shaHex(availJSON), Bytes: int64(len(availJSON))},
+					"chunks_jsonl":      {URLPath: "export/snapshots/usdm/p_in/r/chunks.jsonl", SHA256: shaHex(chunksJSONL), Bytes: 0},
+					"catalog_sqlite":    {URLPath: "export/snapshots/usdm/p_in/r/catalog.sqlite", SHA256: shaHex(chunksJSONL), Bytes: 0},
+				},
+			},
+			{
+				Market:                   "usdm",
+				PartitionID:              "p_future",
+				IsCold:                   true,
+				Counts:                   map[string]int{"ready": 1, "pending": 0},
+				ReceiveTimeUTCRangeNS:    &TimeRangeNS{Min: 5000, Max: 6000},
+				ReceiveTimeRangeComplete: &trueVal,
+				Files: map[string]ArtifactRef{
+					"partition_json":    {URLPath: "export/snapshots/usdm/p_future/r/partition.json", SHA256: shaHex(partJSON), Bytes: int64(len(partJSON))},
+					"availability_json": {URLPath: "export/snapshots/usdm/p_future/r/availability.json", SHA256: shaHex(availJSON), Bytes: int64(len(availJSON))},
+					"chunks_jsonl":      {URLPath: "export/snapshots/usdm/p_future/r/chunks.jsonl", SHA256: shaHex(chunksJSONL), Bytes: 0},
+					"catalog_sqlite":    {URLPath: "export/snapshots/usdm/p_future/r/catalog.sqlite", SHA256: shaHex(chunksJSONL), Bytes: 0},
+				},
+			},
+		},
+	}
+	manBytes, _ := json.Marshal(manifest)
+	latestBytes, _ := json.Marshal(LatestIndex{
+		SchemaVersion:   "mcp-export.v1",
+		RevisionID:      "rev-prune-test",
+		ManifestRelPath: "revisions/rev-prune-test/manifest.json",
+		ManifestURLPath: "export/revisions/rev-prune-test/manifest.json",
+		ManifestSHA256:  shaHex(manBytes),
+		PartitionCount:  3,
+	})
+
+	var outOfWindowHits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/export/latest.json":
+			_, _ = w.Write(latestBytes)
+		case "/export/revisions/rev-prune-test/manifest.json":
+			_, _ = w.Write(manBytes)
+		case "/export/snapshots/usdm/p_in/r/partition.json":
+			_, _ = w.Write(partJSON)
+		case "/export/snapshots/usdm/p_in/r/availability.json":
+			_, _ = w.Write(availJSON)
+		case "/export/snapshots/usdm/p_in/r/chunks.jsonl":
+			_, _ = w.Write(chunksJSONL)
+		default:
+			if strings.Contains(r.URL.Path, "p_past") || strings.Contains(r.URL.Path, "p_future") {
+				outOfWindowHits++
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte("<html><head><title>403 Forbidden</title></head><body>nginx</body></html>"))
+				return
+			}
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	cfg := &config.Config{DataDir: dir, RecorderPrivateURL: srv.URL, RecorderHTTPSURL: srv.URL, HTTPTimeout: 5 * time.Second}
+	cl := NewClient(cfg, cache.NewManager(dir, srv.Client(), 1, 0, nil))
+
+	// Case 1: Query [1000, 2000) -> MUST skip p_past & p_future with ZERO HTTP requests and succeed!
+	snap, err := cl.SyncSnapshotWithOptions(context.Background(), "", false, SyncOptions{
+		Market:     "usdm",
+		StartUTCNS: 1000,
+		EndUTCNS:   2000,
+	})
+	if err != nil {
+		t.Fatalf("expected in-window sync to succeed by skipping out-of-window 403 partitions, got %v", err)
+	}
+	if outOfWindowHits != 0 {
+		t.Fatalf("expected 0 HTTP hits to out-of-window partitions, got %d", outOfWindowHits)
+	}
+	if len(snap.Partitions) != 1 || snap.Partitions[0].Manifest.PartitionID != "p_in" {
+		t.Fatalf("expected only p_in loaded, got %d", len(snap.Partitions))
+	}
+
+	// Case 2: Query [5000, 6000) -> p_future IS in window, MUST hit 403 and fail with clean error (no HTML)!
+	_, err = cl.SyncSnapshotWithOptions(context.Background(), "", false, SyncOptions{
+		Market:     "usdm",
+		StartUTCNS: 5000,
+		EndUTCNS:   6000,
+	})
+	if err == nil {
+		t.Fatalf("expected in-window 403 partition to fail")
+	}
+	if strings.Contains(err.Error(), "<html") {
+		t.Fatalf("expected HTML stripped from error, got %q", err.Error())
+	}
+}

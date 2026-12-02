@@ -19,6 +19,8 @@ import subprocess
 import sys
 import time
 from typing import Any
+import urllib.error
+import urllib.request
 
 REPO = Path(__file__).resolve().parent.parent
 for _extra_sys_path in (
@@ -663,6 +665,7 @@ def _inspect_snapshot_catalog(
         verified_bytes = row["stored_bytes"]
         verified_sha256 = row["stored_sha256"]
         resolved_manifest_file: Path | None = None
+        manifest_bytes_val: int | None = None
 
         if tx is None:
             pending_reason = (
@@ -721,6 +724,12 @@ def _inspect_snapshot_catalog(
                             manifest_url_path = f"archive/{storage_id}/{manifest_norm}"
                             ready_files_to_grant.add(manifest_path)
                             resolved_manifest_file = manifest_path
+                            manifest_bytes_val = file_sizes.get(manifest_norm)
+                            if manifest_bytes_val is None and manifest_path.is_file():
+                                try:
+                                    manifest_bytes_val = manifest_path.stat().st_size
+                                except OSError:
+                                    manifest_bytes_val = None
 
         if ready:
             counts["ready"] += 1
@@ -775,6 +784,7 @@ def _inspect_snapshot_catalog(
             "external_manifest_relative_path": ext_manifest_rel,
             "archive_url_path": archive_url_path,
             "manifest_url_path": manifest_url_path,
+            "manifest_bytes": manifest_bytes_val,
             "record_count": int(row["record_count"] or 0),
             "uncompressed_bytes": row["uncompressed_bytes"],
             "stored_bytes": verified_bytes,
@@ -875,32 +885,228 @@ def _snapshot_is_valid(
     return True
 
 
+def _compute_partition_time_envelope(
+    chunk_entries: list[dict[str, Any]],
+    availability_payload: dict[str, Any] | None = None,
+    p_meta: dict[str, Any] | None = None,
+    counts: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Compute authoritative receive/exchange UTC ns range and completeness for a partition."""
+    recv_min: int | None = None
+    recv_max: int | None = None
+    exch_min: int | None = None
+    exch_max: int | None = None
+    missing_recv_range = False
+    missing_exch_range = False
+
+    def _upd_recv(lo: Any, hi: Any) -> None:
+        nonlocal recv_min, recv_max
+        if isinstance(lo, int) and lo > 0:
+            recv_min = lo if recv_min is None else min(recv_min, lo)
+        if isinstance(hi, int) and hi > 0:
+            recv_max = hi if recv_max is None else max(recv_max, hi)
+
+    def _upd_exch(lo: Any, hi: Any) -> None:
+        nonlocal exch_min, exch_max
+        if isinstance(lo, int) and lo > 0:
+            exch_min = lo if exch_min is None else min(exch_min, lo)
+        if isinstance(hi, int) and hi > 0:
+            exch_max = hi if exch_max is None else max(exch_max, hi)
+
+    for item in chunk_entries:
+        rec_cnt = int(item.get("record_count") or 0)
+        rng = item.get("receive_time_utc_range_ns")
+        if isinstance(rng, dict) and isinstance(rng.get("min"), int) and isinstance(rng.get("max"), int):
+            _upd_recv(rng["min"], rng["max"])
+        elif rec_cnt > 0 or bool(item.get("ready")):
+            missing_recv_range = True
+
+        ex_ranges = item.get("exchange_time_ranges")
+        found_exch = False
+        if isinstance(ex_ranges, dict):
+            for sub in ex_ranges.values():
+                if isinstance(sub, dict):
+                    lo = sub.get("min")
+                    hi = sub.get("max")
+                    if isinstance(lo, int) and lo > 0 and isinstance(hi, int) and hi > 0:
+                        _upd_exch(lo, hi)
+                        found_exch = True
+        if not found_exch and (rec_cnt > 0 or bool(item.get("ready"))):
+            missing_exch_range = True
+
+    if isinstance(availability_payload, dict):
+        for gap in availability_payload.get("gaps") or []:
+            if isinstance(gap, dict):
+                _upd_recv(gap.get("started_at_utc_ns"), gap.get("ended_at_utc_ns"))
+        for ev in availability_payload.get("discontinuity_events") or []:
+            if isinstance(ev, dict):
+                ts = ev.get("occurred_at_utc_ns") or ev.get("timestamp_utc_ns") or ev.get("created_at_utc_ns")
+                _upd_recv(ts, ts)
+
+    if isinstance(p_meta, dict):
+        pm_rng = p_meta.get("receive_time_utc_range_ns")
+        if isinstance(pm_rng, dict):
+            _upd_recv(pm_rng.get("min"), pm_rng.get("max"))
+
+    pending_cnt = int((counts or {}).get("pending") or 0)
+    recv_range = {"min": recv_min, "max": recv_max} if (recv_min is not None and recv_max is not None) else None
+    exch_range = {"min": exch_min, "max": exch_max} if (exch_min is not None and exch_max is not None) else None
+    recv_complete = bool(recv_range is not None and not missing_recv_range and pending_cnt == 0)
+    exch_complete = bool(exch_range is not None and not missing_exch_range and pending_cnt == 0)
+    return {
+        "receive_time_utc_range_ns": recv_range,
+        "receive_time_range_complete": recv_complete,
+        "exchange_time_utc_range_ns": exch_range,
+        "exchange_time_range_complete": exch_complete,
+    }
+
+
+def _backfill_reused_partition_time_envelope(
+    export_root: Path,
+    entry: dict[str, Any],
+) -> dict[str, Any]:
+    """Attach authoritative time envelope to a reused cold partition entry if missing."""
+    if (
+        isinstance(entry.get("receive_time_utc_range_ns"), dict)
+        and "receive_time_range_complete" in entry
+    ):
+        return entry
+    updated = dict(entry)
+    files = entry.get("files") or {}
+    chunk_entries: list[dict[str, Any]] = []
+    avail_payload: dict[str, Any] = {}
+    p_meta: dict[str, Any] = {}
+
+    chunks_meta = files.get("chunks_jsonl")
+    if isinstance(chunks_meta, dict) and isinstance(chunks_meta.get("url_path"), str):
+        cpath = export_root / chunks_meta["url_path"].removeprefix("export/")
+        if cpath.is_file():
+            with cpath.open("r", encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                        if isinstance(obj, dict):
+                            chunk_entries.append(obj)
+                    except json.JSONDecodeError:
+                        pass
+
+    avail_meta = files.get("availability_json")
+    if isinstance(avail_meta, dict) and isinstance(avail_meta.get("url_path"), str):
+        apath = export_root / avail_meta["url_path"].removeprefix("export/")
+        if apath.is_file():
+            try:
+                avail_payload = json.loads(apath.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                avail_payload = {}
+
+    part_meta = files.get("partition_json")
+    if isinstance(part_meta, dict) and isinstance(part_meta.get("url_path"), str):
+        ppath = export_root / part_meta["url_path"].removeprefix("export/")
+        if ppath.is_file():
+            try:
+                p_meta = json.loads(ppath.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                p_meta = {}
+
+    envelope = _compute_partition_time_envelope(
+        chunk_entries,
+        availability_payload=avail_payload,
+        p_meta=p_meta,
+        counts=entry.get("counts"),
+    )
+    updated.update(envelope)
+    return updated
+
+
 def _ensure_readable_by_user(
     user: str,
     *,
+    export_root: Path | None = None,
     snapshot_dirs: list[Path],
+    reused_snapshot_dirs: list[Path] | None = None,
     snapshot_files: list[Path],
     archive_files: set[Path],
 ) -> None:
-    """Grant minimal read permissions only to newly created snapshot files/dirs and ungranted archive files."""
+    """Grant minimal read/traverse permissions to ALL snapshot parent dirs, snapshot files, and archive files.
+
+    Unlike earlier versions, this walks every ancestor directory up to export_root (fixing UMask=0027
+    created partition parent dirs), covers reused snapshot directories, and NEVER swallows permission
+    or setfacl failures.
+    """
+    setfacl_bin = shutil.which("setfacl")
+    resolved_root = export_root.resolve() if export_root is not None else None
+
+    # 1. Collect all ancestor directories between each snapshot dir (new + reused) and export_root.
+    ancestor_dirs: set[Path] = set()
+    for d in [*(snapshot_dirs or []), *(reused_snapshot_dirs or [])]:
+        if not d.exists():
+            continue
+        cur = d.resolve()
+        while True:
+            ancestor_dirs.add(cur)
+            if resolved_root is not None:
+                if cur == resolved_root or resolved_root not in cur.parents:
+                    break
+            else:
+                break
+            cur = cur.parent
+
+    # Ensure traverse/read on all ancestor dirs under export_root.
+    for d in sorted(ancestor_dirs):
+        mode = stat.S_IMODE(d.stat().st_mode)
+        if (mode & stat.S_IXOTH) == 0 or (mode & stat.S_IROTH) == 0:
+            try:
+                os.chmod(d, mode | 0o755)
+            except OSError as chmod_exc:
+                if setfacl_bin:
+                    subprocess.run(
+                        [setfacl_bin, "-m", f"u:{user}:rX", str(d)],
+                        check=True,
+                    )
+                else:
+                    raise PermissionError(f"cannot grant traverse permission to {user} on {d}") from chmod_exc
+        if setfacl_bin:
+            # Also guarantee explicit user ACL if an existing ACL mask could otherwise restrict access.
+            subprocess.run(
+                [setfacl_bin, "-m", f"u:{user}:rX", str(d)],
+                check=True,
+            )
+
+    # 2. Newly created snapshot trees: ensure 0755 dirs and 0644 files (fail loud on error).
     for d in snapshot_dirs:
         if d.is_dir():
             for p in [d, *d.rglob("*")]:
-                try:
-                    if p.is_dir():
+                if p.is_dir():
+                    try:
                         os.chmod(p, 0o755)
-                    elif p.is_file():
+                    except OSError as exc:
+                        if setfacl_bin:
+                            subprocess.run([setfacl_bin, "-m", f"u:{user}:rX", str(p)], check=True)
+                        else:
+                            raise PermissionError(f"snapshot dir unreadable by {user}: {p}") from exc
+                elif p.is_file():
+                    try:
                         os.chmod(p, 0o644)
-                except OSError:
-                    pass
+                    except OSError as exc:
+                        if setfacl_bin:
+                            subprocess.run([setfacl_bin, "-m", f"u:{user}:r", str(p)], check=True)
+                        else:
+                            raise PermissionError(f"snapshot file unreadable by {user}: {p}") from exc
+
     for f in snapshot_files:
         if f.is_file():
             try:
                 os.chmod(f, 0o644)
-            except OSError:
-                pass
+            except OSError as exc:
+                if setfacl_bin:
+                    subprocess.run([setfacl_bin, "-m", f"u:{user}:r", str(f)], check=True)
+                else:
+                    raise PermissionError(f"snapshot file unreadable by {user}: {f}") from exc
 
-    setfacl_bin = shutil.which("setfacl")
+    # 3. Newly granted archive files: strict check=True on setfacl!
     need_acl: list[str] = []
     for f in sorted(archive_files):
         if not f.is_file():
@@ -920,8 +1126,58 @@ def _ensure_readable_by_user(
         for start in range(0, len(need_acl), chunk_size):
             subprocess.run(
                 [setfacl_bin, "-m", f"u:{user}:r", *need_acl[start : start + chunk_size]],
-                check=False,
+                check=True,
             )
+
+
+def _verify_http_readability(
+    http_verify_base_url: str,
+    *,
+    manifest_url_path: str,
+    partitions: list[dict[str, Any]],
+    extra_url_paths: list[str] = (),
+    timeout_seconds: float = 5.0,
+) -> dict[str, Any]:
+    """Verify candidate revision manifest & ALL partition index URLs via real local nginx HTTP HEAD before switching latest.json."""
+    base = http_verify_base_url.rstrip("/")
+    urls_to_check: list[str] = [manifest_url_path]
+    for p in partitions:
+        files = p.get("files") or {}
+        for key in ("partition_json", "availability_json", "chunks_jsonl", "catalog_sqlite"):
+            meta = files.get(key)
+            if isinstance(meta, dict) and isinstance(meta.get("url_path"), str):
+                urls_to_check.append(meta["url_path"])
+    seen: set[str] = set()
+    ordered_urls: list[str] = []
+    for u in [*urls_to_check, *extra_url_paths]:
+        norm = u.lstrip("/")
+        if norm and norm not in seen:
+            seen.add(norm)
+            ordered_urls.append(norm)
+
+    failures: list[dict[str, Any]] = []
+    for rel in ordered_urls:
+        full_url = f"{base}/{rel}"
+        req = urllib.request.Request(full_url, method="HEAD")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
+                code = int(getattr(resp, "status", 200))
+                if code != 200:
+                    failures.append({"url_path": rel, "status": code})
+        except urllib.error.HTTPError as exc:
+            failures.append({"url_path": rel, "status": int(exc.code), "reason": str(exc.reason)})
+        except Exception as exc:
+            failures.append({"url_path": rel, "status": 0, "reason": str(exc)})
+        if len(failures) >= 10:
+            break
+
+    if failures:
+        first = failures[0]
+        raise PermissionError(
+            f"pre-switch nginx HTTP readability check failed ({len(failures)} error(s), "
+            f"first={first['url_path']} status={first['status']}): latest.json NOT switched"
+        )
+    return {"checked": len(ordered_urls), "ok": len(ordered_urls), "base_url": base}
 
 
 def _verify_paths_readable(paths: list[Path], *, read_user: str | None) -> None:
@@ -1081,6 +1337,7 @@ def publish_export(
     grant_read_user: str | None = None,
     nginx_conf_out: Path | None = None,
     listen_addrs: tuple[str, ...] = ("127.0.0.1:18080",),
+    http_verify_base_url: str | None = None,
 ) -> dict[str, Any]:
     """Discover partitions, run bounded SQLite online backups, validate, and atomically switch latest.json."""
 
@@ -1099,6 +1356,7 @@ def publish_export(
             grant_read_user=grant_read_user,
             nginx_conf_out=nginx_conf_out,
             listen_addrs=listen_addrs,
+            http_verify_base_url=http_verify_base_url,
         )
 
 
@@ -1112,6 +1370,7 @@ def _publish_export_locked(
     grant_read_user: str | None,
     nginx_conf_out: Path | None,
     listen_addrs: tuple[str, ...],
+    http_verify_base_url: str | None = None,
 ) -> dict[str, Any]:
     previous_manifest = _load_previous_manifest(export_root)
     previous_by_key = {
@@ -1129,7 +1388,9 @@ def _publish_export_locked(
     published_partitions: list[dict[str, Any]] = []
     ready_files_to_grant: set[Path] = set()
     new_snapshot_dirs: list[Path] = []
+    reused_snapshot_dirs: list[Path] = []
     new_snapshot_files: list[Path] = []
+    new_archive_verify_urls: list[str] = []
     target_indexes_cache: dict[str, dict[str, int]] = {}
     telemetry_partitions: list[dict[str, Any]] = []
     reused_count = 0
@@ -1169,7 +1430,11 @@ def _publish_export_locked(
                     assert prev is not None
                     for sid, target_str in (prev.get("resolved_archive_targets") or {}).items():
                         discovered_archive_roots.setdefault(sid, Path(target_str))
-                    published_partitions.append(prev)
+                    reused_entry = _backfill_reused_partition_time_envelope(export_root, prev)
+                    snap_rel_prev = reused_entry.get("snapshot_rel_dir")
+                    if isinstance(snap_rel_prev, str) and snap_rel_prev:
+                        reused_snapshot_dirs.append(export_root / snap_rel_prev)
+                    published_partitions.append(reused_entry)
                     telemetry_partitions.append(
                         {
                             "market": part.market,
@@ -1280,6 +1545,26 @@ def _publish_export_locked(
                     },
                 }
 
+                envelope = _compute_partition_time_envelope(
+                    chunk_entries,
+                    availability_payload=availability,
+                    p_meta=p_meta,
+                    counts=counts,
+                )
+                # Sample newly published ready archive objects (first + last up to 8 per partition) for HTTP HEAD verification
+                ready_arch_urls = [
+                    u
+                    for c in chunk_entries
+                    if c.get("ready")
+                    for u in (c.get("archive_url_path"), c.get("manifest_url_path"))
+                    if isinstance(u, str) and u
+                ]
+                if len(ready_arch_urls) <= 8:
+                    new_archive_verify_urls.extend(ready_arch_urls)
+                else:
+                    new_archive_verify_urls.extend(ready_arch_urls[:4])
+                    new_archive_verify_urls.extend(ready_arch_urls[-4:])
+
                 part_entry = {
                     "market": part.market,
                     "partition_id": part.partition_id,
@@ -1289,6 +1574,7 @@ def _publish_export_locked(
                     "chunk_metadata_version": CHUNK_METADATA_VERSION,
                     "snapshot_rel_dir": snap_rel,
                     "counts": counts,
+                    **envelope,
                     "resolved_archive_targets": {
                         sid: str(p) for sid, p in sorted(external_roots.items())
                     },
@@ -1350,7 +1636,9 @@ def _publish_export_locked(
         if grant_read_user:
             _ensure_readable_by_user(
                 grant_read_user,
+                export_root=export_root,
                 snapshot_dirs=new_snapshot_dirs,
+                reused_snapshot_dirs=reused_snapshot_dirs,
                 snapshot_files=new_snapshot_files,
                 archive_files=ready_files_to_grant,
             )
@@ -1374,6 +1662,15 @@ def _publish_export_locked(
                         rendered_nginx,
                     )
 
+        http_verify_summary: dict[str, Any] | None = None
+        if http_verify_base_url:
+            http_verify_summary = _verify_http_readability(
+                http_verify_base_url,
+                manifest_url_path=f"export/revisions/{rev_id}/manifest.json",
+                partitions=published_partitions,
+                extra_url_paths=new_archive_verify_urls,
+            )
+
         latest_payload = {
             "schema_version": EXPORT_SCHEMA_VERSION,
             "revision_id": rev_id,
@@ -1388,6 +1685,8 @@ def _publish_export_locked(
             },
             "telemetry": rev_manifest["telemetry"],
         }
+        if http_verify_summary is not None:
+            latest_payload["http_verify"] = http_verify_summary
         latest_path = export_root / "latest.json"
         _atomic_write_json(latest_path, latest_payload)
         if grant_read_user:
@@ -1468,6 +1767,16 @@ def main(argv: list[str] | None = None) -> int:
         default=[],
         help="Nginx listen address (default 127.0.0.1:18080)",
     )
+    parser.add_argument(
+        "--http-verify-base-url",
+        default=None,
+        help="Optional local nginx base URL (e.g. http://127.0.0.1:18080) verified via HTTP HEAD before switching latest.json",
+    )
+    parser.add_argument(
+        "--skip-http-verify",
+        action="store_true",
+        help="Skip pre-switch local nginx HTTP HEAD verification even when --grant-read-user is set",
+    )
     args = parser.parse_args(argv)
 
     configs = discover_market_configs(
@@ -1478,6 +1787,17 @@ def main(argv: list[str] | None = None) -> int:
         extra_roots=_parse_extra_roots(args.extra_root),
     )
     listen_addrs = tuple(args.listen) if args.listen else ("127.0.0.1:18080",)
+    http_verify_url: str | None = None
+    if not args.skip_http_verify:
+        if args.http_verify_base_url:
+            http_verify_url = str(args.http_verify_base_url)
+        elif args.grant_read_user and listen_addrs:
+            first_addr = listen_addrs[0]
+            http_verify_url = (
+                first_addr
+                if first_addr.startswith(("http://", "https://"))
+                else f"http://{first_addr}"
+            )
     try:
         result = publish_export(
             export_root=args.export_root,
@@ -1487,6 +1807,7 @@ def main(argv: list[str] | None = None) -> int:
             grant_read_user=args.grant_read_user,
             nginx_conf_out=args.nginx_conf_out,
             listen_addrs=listen_addrs,
+            http_verify_base_url=http_verify_url,
         )
     except CatalogBackupTimeoutError as exc:
         print(json.dumps({"error": "backup_timeout", "detail": str(exc)}), file=sys.stderr)
