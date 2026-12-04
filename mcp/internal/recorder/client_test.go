@@ -984,3 +984,93 @@ func TestDoc21_PartitionPruningBeforeHTTPSkipsOutOfWindow403AndFailsInWindow403(
 		t.Fatalf("expected HTML stripped from error, got %q", err.Error())
 	}
 }
+
+func TestDoc22_ExchangeTimeNSUnitAndSidecarManifestBytesBudget(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{DataDir: dir, HTTPTimeout: 5 * time.Second}
+	cl := NewClient(cfg, cache.NewManager(dir, http.DefaultClient, 1, 0, nil))
+	bTrue := true
+
+	// 1. Legacy unversioned partition with ms values MUST NOT be pruned before I/O!
+	legacyPart := PartitionManifest{
+		Market:                    "usdm",
+		PartitionID:               "p-legacy-ms",
+		ExchangeTimeUTCRangeNS:    &TimeRangeNS{Min: 1796255999935, Max: 1796256922271},
+		ExchangeTimeRangeComplete: &bTrue,
+		ExchangeTimeUnit:          "",
+	}
+	if cl.canPrunePartitionBeforeIO(legacyPart, SyncOptions{
+		Market:             "usdm",
+		StartUTCNS:         1796255999935000000,
+		EndUTCNS:           1796255999935000001,
+		PreferExchangeTime: true,
+	}) {
+		t.Fatalf("legacy ms partition without exchange_time_unit=ns must NOT be pruned")
+	}
+
+	// 2. Versioned ns partition MUST NOT prune its own first nanosecond, and MUST prune strictly outside!
+	nsPart := PartitionManifest{
+		Market:                    "usdm",
+		PartitionID:               "p-ns",
+		ExchangeTimeUTCRangeNS:    &TimeRangeNS{Min: 1796255999935000000, Max: 1796256922271000000},
+		ExchangeTimeRangeComplete: &bTrue,
+		ExchangeTimeUnit:          "ns",
+	}
+	if cl.canPrunePartitionBeforeIO(nsPart, SyncOptions{
+		Market:             "usdm",
+		StartUTCNS:         1796255999935000000,
+		EndUTCNS:           1796255999935000001,
+		PreferExchangeTime: true,
+	}) {
+		t.Fatalf("ns partition wrongly pruned its own first valid nanosecond!")
+	}
+	if !cl.canPrunePartitionBeforeIO(nsPart, SyncOptions{
+		Market:             "usdm",
+		StartUTCNS:         1796255999934000000,
+		EndUTCNS:           1796255999935000000, // half-open end == min -> provably disjoint
+		PreferExchangeTime: true,
+	}) {
+		t.Fatalf("expected half-open [start, min) strictly before partition to be pruned")
+	}
+
+	// 3. Real chunk d1e2bc65 (raw=634840, sidecar manifest_bytes=4519) -> total 639359 B, 0 unknown sidecars!
+	rawBytes := int64(634840)
+	manBytes := int64(4519)
+	sha := "60ea6f77311528308de8e1c500c997cc35cbc626159e695b5ed92f9d42d76f5a"
+	relRaw := "raw/d1e2bc65.bmdr.zst"
+	relMan := "manifests/d1e2bc65.manifest.json"
+	urlRaw := "archive/s1/" + relRaw
+	urlMan := "archive/s1/" + relMan
+	plan := &QueryPlan{
+		RevisionID: "rev-doc22",
+		Market:     "usdm",
+		PlannedChunks: []PlannedChunk{
+			{
+				PartitionID:       "p-ns",
+				StorageID:         "s1",
+				LocalRawPath:      filepath.Join(dir, "recorder", "storage", "s1", relRaw),
+				LocalManifestPath: filepath.Join(dir, "recorder", "storage", "s1", relMan),
+				Chunk: ChunkEntry{
+					ChunkID:                 "d1e2bc65-b582-4ed4-a2ab-315dca9a14c8",
+					Market:                  "um_perpetual",
+					Stream:                  "agg_trade",
+					Ready:                   true,
+					StoredBytes:             &rawBytes,
+					ManifestBytes:           &manBytes,
+					StoredSHA256:            &sha,
+					TargetRelativePath:      &relRaw,
+					ExternalManifestRelPath: &relMan,
+					ArchiveURLPath:          &urlRaw,
+					ManifestURLPath:         &urlMan,
+				},
+			},
+		},
+	}
+	cl.RecomputePlanObjectMetrics(plan)
+	if plan.EstimatedRawBytes != 634840 || plan.EstimatedManifestBytes != 4519 || plan.EstimatedDownloadBytes != 639359 {
+		t.Fatalf("unexpected byte accounting: raw=%d manifest=%d total=%d", plan.EstimatedRawBytes, plan.EstimatedManifestBytes, plan.EstimatedDownloadBytes)
+	}
+	if plan.UnknownSizeManifestCount != 0 {
+		t.Fatalf("expected 0 unknown-size manifests when manifest_bytes is known, got %d", plan.UnknownSizeManifestCount)
+	}
+}

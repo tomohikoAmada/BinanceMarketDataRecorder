@@ -2273,6 +2273,12 @@ func summarizeJob(job *cache.PrefetchJob, includeItems bool) map[string]any {
 		"total_bytes":     job.TotalBytes,
 		"completed_bytes": job.CompletedBytes,
 	}
+	if job.Spec != nil {
+		m["spec"] = job.Spec
+		if job.Spec.RevisionID != "" {
+			m["revision_id"] = job.Spec.RevisionID
+		}
+	}
 	if job.LastError != "" {
 		m["last_error"] = job.LastError
 	}
@@ -2684,7 +2690,44 @@ func (s *Server) handleManageLocalCache(ctx context.Context, _ *mcp.CallToolRequ
 		if desc == "" {
 			desc = fmt.Sprintf("prefetch %s rev=%s streams=%v", m, plan.RevisionID, in.Streams)
 		}
-		job, err := s.Jobs.StartOrResume(desc, items, in.JobID)
+		var manifestSHA string
+		if snap != nil && snap.ManifestPath != "" {
+			if sha, _, hErr := cache.FileSHA256(snap.ManifestPath); hErr == nil {
+				manifestSHA = sha
+			}
+		}
+		var depStreams []string
+		reqSet := make(map[string]bool, len(in.Streams))
+		for _, rs := range in.Streams {
+			reqSet[strings.ToLower(strings.TrimSpace(rs))] = true
+		}
+		for _, ps := range plan.Streams {
+			if !reqSet[strings.ToLower(strings.TrimSpace(ps))] {
+				depStreams = append(depStreams, ps)
+			}
+		}
+		var startStr, endStr string
+		if startNS > 0 {
+			startStr = strconv.FormatInt(startNS, 10)
+		}
+		if endNS > 0 {
+			endStr = strconv.FormatInt(endNS, 10)
+		}
+		jobSpec := &cache.JobSpec{
+			Source:            "recorder",
+			RevisionID:        plan.RevisionID,
+			ManifestSHA256:    manifestSHA,
+			Market:            string(m),
+			Symbols:           append([]string(nil), symbols...),
+			RequestedStreams:  append([]string(nil), in.Streams...),
+			DependencyStreams: depStreams,
+			StartUTCNS:        startStr,
+			EndUTCNS:          endStr,
+			ClockPolicy:       "recorder_receive_utc_ns",
+			IncludeBaseline:   in.IncludeBaseline,
+			DataRoot:          s.Cfg.DataDir,
+		}
+		job, err := s.Jobs.StartOrResumeWithSpec(desc, items, in.JobID, jobSpec)
 		if err != nil {
 			return nil, nil, err
 		}

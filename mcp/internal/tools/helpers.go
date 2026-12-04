@@ -412,6 +412,7 @@ func planSummaryMap(plan *recorder.QueryPlan) map[string]any {
 		"estimated_download_bytes":       plan.EstimatedDownloadBytes,
 		"estimated_raw_bytes":            plan.EstimatedRawBytes,
 		"estimated_catalog_bytes":        plan.EstimatedCatalogBytes,
+		"estimated_manifest_bytes":       plan.EstimatedManifestBytes,
 		"estimated_uncompressed_bytes":   plan.EstimatedUncompressedBytes,
 		"missing_catalog_count":          plan.MissingCatalogCount,
 		"missing_manifest_count":         plan.MissingManifestCount,

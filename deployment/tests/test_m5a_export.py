@@ -908,3 +908,51 @@ def test_publish_export_parent_dir_perms_time_envelope_and_http_verify_gate(tmp_
         server.shutdown()
 
 
+def test_doc22_exchange_time_envelope_normalizes_ms_to_ns_and_preserves_ns() -> None:
+    """Doc 22 §7: publisher converts ms exchange_time_ranges to ns once and emits exchange_time_unit='ns'."""
+    real_chunk = {
+        "chunk_id": "d1e2bc65-b582-4ed4-a2ab-315dca9a14c8",
+        "ready": True,
+        "record_count": 100,
+        "receive_time_utc_range_ns": {
+            "min": 1796256000037687160,
+            "max": 1796256922272633513,
+        },
+        "exchange_time_ranges": {
+            "event": {"min": 1796256000028, "max": 1796256922271},
+            "trade": {"min": 1796255999935, "max": 1796256922121},
+        },
+    }
+    env = publish_mcp_export._compute_partition_time_envelope(
+        chunk_entries=[real_chunk],
+        availability_payload={},
+        p_meta={},
+        counts={"ready": 1, "pending": 0},
+    )
+    assert env["exchange_time_unit"] == "ns"
+    assert env["exchange_time_range_complete"] is True
+    assert env["exchange_time_utc_range_ns"] == {
+        "min": 1796255999935000000,
+        "max": 1796256922271000000,
+    }
+    # Already-ns input must NOT be double-multiplied!
+    ns_chunk = {
+        "chunk_id": "already-ns",
+        "ready": True,
+        "record_count": 5,
+        "receive_time_utc_range_ns": {"min": 1796256000000000000, "max": 1796256001000000000},
+        "exchange_time_ranges": {"event": {"min": 1796255999935000000, "max": 1796256000999000000}},
+    }
+    env2 = publish_mcp_export._compute_partition_time_envelope(
+        chunk_entries=[ns_chunk],
+        availability_payload={},
+        p_meta={},
+        counts={"ready": 1, "pending": 0},
+    )
+    assert env2["exchange_time_utc_range_ns"] == {
+        "min": 1796255999935000000,
+        "max": 1796256000999000000,
+    }
+
+
+

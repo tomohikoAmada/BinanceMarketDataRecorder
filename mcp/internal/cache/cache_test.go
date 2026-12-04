@@ -616,3 +616,47 @@ func TestDoc21_ResumeReverifiesDeletedAndCorruptedFilesCompactCheckpointAndHTMLS
 		t.Fatalf("unexpected compact summary: %+v err=%v", sum, err)
 	}
 }
+
+func TestDoc22_JobSpecPersistsAcrossSessionsAndSurvivesResume(t *testing.T) {
+	dir := t.TempDir()
+	mgr := NewManager(dir, http.DefaultClient, 1, 0, nil)
+	jc1 := NewJobCoordinator(mgr)
+	spec := &JobSpec{
+		Source:            "recorder",
+		RevisionID:        "20261203T031016Z-1796267416191611400",
+		ManifestSHA256:    "35fdf9347deb213015252d44039ce2ebf35a81f7670272b772f027604be801e6",
+		Market:            "usdm",
+		Symbols:           []string{"BTCUSDT"},
+		RequestedStreams:  []string{"mark_price"},
+		DependencyStreams: []string{},
+		StartUTCNS:        "1794752640000000000",
+		EndUTCNS:          "1794752700000000000",
+		ClockPolicy:       "recorder_receive_utc_ns",
+		DataRoot:          dir,
+	}
+	job, err := jc1.StartOrResumeWithSpec("mark_price slice", []JobItem{{ItemID: "noop", Completed: true}}, "", spec)
+	if err != nil {
+		t.Fatalf("StartOrResumeWithSpec: %v", err)
+	}
+	// Wait for completion
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		s, sErr := jc1.LoadJobSummary(job.JobID)
+		if sErr == nil && s.State == "completed" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timeout waiting for spec job")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// Reopen in brand-new JobCoordinator (simulating app restart / new session)
+	jc2 := NewJobCoordinator(NewManager(dir, http.DefaultClient, 1, 0, nil))
+	listed, err := jc2.ListJobs()
+	if err != nil || len(listed) != 1 {
+		t.Fatalf("ListJobs after restart: len=%d err=%v", len(listed), err)
+	}
+	if listed[0].Spec == nil || listed[0].Spec.RevisionID != spec.RevisionID || len(listed[0].Spec.RequestedStreams) != 1 || listed[0].Spec.RequestedStreams[0] != "mark_price" || listed[0].Spec.StartUTCNS != spec.StartUTCNS {
+		t.Fatalf("persisted JobSpec lost/corrupted across restart: %+v", listed[0].Spec)
+	}
+}

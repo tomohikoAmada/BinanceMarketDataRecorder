@@ -31,6 +31,40 @@ type JobItem struct {
 	PostWriteContent json.RawMessage `json:"post_write_content,omitempty"`
 }
 
+// JobSpec captures the immutable resolved request specification bound to a persistent prefetch job
+// so cross-session reopen/indexing/research never substitutes current form state or drifts revisions.
+type JobSpec struct {
+	Source            string   `json:"source,omitempty"`
+	RevisionID        string   `json:"revision_id,omitempty"`
+	ManifestSHA256    string   `json:"manifest_sha256,omitempty"`
+	Market            string   `json:"market,omitempty"`
+	Symbols           []string `json:"symbols,omitempty"`
+	RequestedStreams  []string `json:"requested_streams,omitempty"`
+	DependencyStreams []string `json:"dependency_streams,omitempty"`
+	StartUTCNS        string   `json:"start_utc_ns,omitempty"`
+	EndUTCNS          string   `json:"end_utc_ns,omitempty"`
+	ClockPolicy       string   `json:"clock_policy,omitempty"`
+	IncludeBaseline   bool     `json:"include_baseline,omitempty"`
+	DataRoot          string   `json:"data_root,omitempty"`
+}
+
+func cloneJobSpec(s *JobSpec) *JobSpec {
+	if s == nil {
+		return nil
+	}
+	cp := *s
+	if s.Symbols != nil {
+		cp.Symbols = append([]string(nil), s.Symbols...)
+	}
+	if s.RequestedStreams != nil {
+		cp.RequestedStreams = append([]string(nil), s.RequestedStreams...)
+	}
+	if s.DependencyStreams != nil {
+		cp.DependencyStreams = append([]string(nil), s.DependencyStreams...)
+	}
+	return &cp
+}
+
 // PrefetchJob tracks durable chunk-level/file-level bulk download progress across cancellations and restarts.
 type PrefetchJob struct {
 	JobID              string         `json:"job_id"`
@@ -42,6 +76,7 @@ type PrefetchJob struct {
 	CompletedItems     int            `json:"completed_items"`
 	TotalBytes         int64          `json:"total_bytes"`
 	CompletedBytes     int64          `json:"completed_bytes"`
+	Spec               *JobSpec       `json:"spec,omitempty"`
 	PlanFile           string         `json:"plan_file,omitempty"`
 	CompletedBitmapB64 string         `json:"completed_bitmap_b64,omitempty"`
 	FailedItems        map[int]string `json:"failed_items,omitempty"`
@@ -53,6 +88,7 @@ type jobPlanFile struct {
 	JobID       string    `json:"job_id"`
 	Description string    `json:"description"`
 	CreatedAt   string    `json:"created_at"`
+	Spec        *JobSpec  `json:"spec,omitempty"`
 	Items       []JobItem `json:"items"`
 }
 
@@ -157,6 +193,7 @@ func (jc *JobCoordinator) SaveJob(job *PrefetchJob) error {
 				JobID:       job.JobID,
 				Description: job.Description,
 				CreatedAt:   job.CreatedAt,
+				Spec:        cloneJobSpec(job.Spec),
 				Items:       job.Items,
 			}
 			planRaw, mErr := json.Marshal(planDoc)
@@ -181,6 +218,7 @@ func (jc *JobCoordinator) SaveJob(job *PrefetchJob) error {
 		CompletedItems:     job.CompletedItems,
 		TotalBytes:         job.TotalBytes,
 		CompletedBytes:     job.CompletedBytes,
+		Spec:               cloneJobSpec(job.Spec),
 		PlanFile:           job.PlanFile,
 		CompletedBitmapB64: b64,
 		FailedItems:        failed,
@@ -228,6 +266,9 @@ func (jc *JobCoordinator) LoadJob(jobID string) (*PrefetchJob, error) {
 				var planDoc jobPlanFile
 				if uErr := json.Unmarshal(planRaw, &planDoc); uErr == nil {
 					job.Items = planDoc.Items
+					if job.Spec == nil && planDoc.Spec != nil {
+						job.Spec = cloneJobSpec(planDoc.Spec)
+					}
 					if job.CompletedBitmapB64 != "" || job.FailedItems != nil {
 						applyCompletedBitmap(job.Items, job.CompletedBitmapB64, job.FailedItems)
 					}
@@ -292,9 +333,13 @@ func (jc *JobCoordinator) verifyItemOnDisk(item *JobItem) bool {
 }
 
 // StartOrResume creates (if new) or resumes an interrupted/cancelled job asynchronously.
-// On resume, every previously completed item is re-verified against disk (file, size, SHA-256, receipt,
-// and derived post-write file); missing or corrupted items are re-queued under the same job_id.
 func (jc *JobCoordinator) StartOrResume(description string, items []JobItem, existingJobID string) (*PrefetchJob, error) {
+	return jc.StartOrResumeWithSpec(description, items, existingJobID, nil)
+}
+
+// StartOrResumeWithSpec creates (if new) or resumes an interrupted/cancelled job asynchronously,
+// persisting the immutable resolved JobSpec into both the compact checkpoint and .plan.json.
+func (jc *JobCoordinator) StartOrResumeWithSpec(description string, items []JobItem, existingJobID string, spec *JobSpec) (*PrefetchJob, error) {
 	var job *PrefetchJob
 	isResume := existingJobID != ""
 	if isResume {
@@ -303,6 +348,9 @@ func (jc *JobCoordinator) StartOrResume(description string, items []JobItem, exi
 			return nil, fmt.Errorf("load job %s for resume: %w", existingJobID, err)
 		}
 		job = loaded
+		if job.Spec == nil && spec != nil {
+			job.Spec = cloneJobSpec(spec)
+		}
 	} else {
 		var rnd [6]byte
 		_, _ = rand.Read(rnd[:])
@@ -312,6 +360,7 @@ func (jc *JobCoordinator) StartOrResume(description string, items []JobItem, exi
 			Description: description,
 			State:       "queued",
 			CreatedAt:   time.Now().UTC().Format(time.RFC3339Nano),
+			Spec:        cloneJobSpec(spec),
 			Items:       items,
 		}
 	}
@@ -362,6 +411,7 @@ func clonePrefetchJobSummary(job *PrefetchJob) *PrefetchJob {
 		return nil
 	}
 	cp := *job
+	cp.Spec = cloneJobSpec(job.Spec)
 	cp.Items = nil
 	cp.CompletedBitmapB64 = ""
 	cp.FailedItems = nil
@@ -373,6 +423,7 @@ func clonePrefetchJob(job *PrefetchJob) *PrefetchJob {
 		return nil
 	}
 	cp := *job
+	cp.Spec = cloneJobSpec(job.Spec)
 	if job.Items != nil {
 		cp.Items = make([]JobItem, len(job.Items))
 		copy(cp.Items, job.Items)

@@ -906,12 +906,23 @@ def _compute_partition_time_envelope(
         if isinstance(hi, int) and hi > 0:
             recv_max = hi if recv_max is None else max(recv_max, hi)
 
+    def _normalize_epoch_to_ns(val: Any) -> int | None:
+        if not isinstance(val, int) or isinstance(val, bool) or val <= 0:
+            return None
+        # Recorder chunk exchange_time_ranges store Binance event/trade/transaction timestamps in milliseconds
+        # (13 digits, ~1.7e12), whereas UTC nanosecond timestamps are 19 digits (>= 1e15).
+        if val < 10**15:
+            return val * 1_000_000
+        return val
+
     def _upd_exch(lo: Any, hi: Any) -> None:
         nonlocal exch_min, exch_max
-        if isinstance(lo, int) and lo > 0:
-            exch_min = lo if exch_min is None else min(exch_min, lo)
-        if isinstance(hi, int) and hi > 0:
-            exch_max = hi if exch_max is None else max(exch_max, hi)
+        lo_ns = _normalize_epoch_to_ns(lo)
+        hi_ns = _normalize_epoch_to_ns(hi)
+        if lo_ns is not None:
+            exch_min = lo_ns if exch_min is None else min(exch_min, lo_ns)
+        if hi_ns is not None:
+            exch_max = hi_ns if exch_max is None else max(exch_max, hi_ns)
 
     for item in chunk_entries:
         rec_cnt = int(item.get("record_count") or 0)
@@ -958,6 +969,7 @@ def _compute_partition_time_envelope(
         "receive_time_range_complete": recv_complete,
         "exchange_time_utc_range_ns": exch_range,
         "exchange_time_range_complete": exch_complete,
+        "exchange_time_unit": "ns",
     }
 
 
@@ -965,10 +977,11 @@ def _backfill_reused_partition_time_envelope(
     export_root: Path,
     entry: dict[str, Any],
 ) -> dict[str, Any]:
-    """Attach authoritative time envelope to a reused cold partition entry if missing."""
+    """Attach authoritative nanosecond time envelope to a reused cold partition entry if missing or legacy ms."""
     if (
         isinstance(entry.get("receive_time_utc_range_ns"), dict)
         and "receive_time_range_complete" in entry
+        and entry.get("exchange_time_unit") == "ns"
     ):
         return entry
     updated = dict(entry)

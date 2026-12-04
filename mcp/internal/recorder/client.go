@@ -56,6 +56,7 @@ type PartitionManifest struct {
 	ReceiveTimeRangeComplete  *bool                  `json:"receive_time_range_complete,omitempty"`
 	ExchangeTimeUTCRangeNS    *TimeRangeNS           `json:"exchange_time_utc_range_ns,omitempty"`
 	ExchangeTimeRangeComplete *bool                  `json:"exchange_time_range_complete,omitempty"`
+	ExchangeTimeUnit          string                 `json:"exchange_time_unit,omitempty"`
 }
 
 // ExportManifest models export/revisions/<revision_id>/manifest.json.
@@ -374,6 +375,7 @@ type QueryPlan struct {
 	EstimatedDownloadBytes      int64                            `json:"estimated_download_bytes"`
 	EstimatedRawBytes           int64                            `json:"estimated_raw_bytes"`
 	EstimatedCatalogBytes       int64                            `json:"estimated_catalog_bytes"`
+	EstimatedManifestBytes      int64                            `json:"estimated_manifest_bytes"`
 	EstimatedUncompressedBytes  int64                            `json:"estimated_uncompressed_bytes"`
 	MissingCatalogCount         int                              `json:"missing_catalog_count"`
 	MissingManifestCount        int                              `json:"missing_manifest_count"`
@@ -587,9 +589,15 @@ func (c *Client) canPrunePartitionBeforeIO(part PartitionManifest, opts SyncOpti
 		if part.ExchangeTimeUTCRangeNS == nil || part.ExchangeTimeRangeComplete == nil || !*part.ExchangeTimeRangeComplete {
 			return false
 		}
+		// Doc 22 §7: Only prune before I/O on exchange time when the manifest explicitly proves nanosecond unit
+		// (exchange_time_unit == "ns") and values are valid nanosecond epochs (>= 1e15). Legacy manifests without
+		// unit proof fall back conservatively to reading chunks.jsonl where per-chunk normalization runs.
+		if !strings.EqualFold(strings.TrimSpace(part.ExchangeTimeUnit), "ns") {
+			return false
+		}
 		eMin := part.ExchangeTimeUTCRangeNS.Min
 		eMax := part.ExchangeTimeUTCRangeNS.Max
-		if eMin <= 0 || eMax <= 0 {
+		if eMin < 1_000_000_000_000_000 || eMax < 1_000_000_000_000_000 || eMax < eMin {
 			return false
 		}
 		if opts.EndUTCNS > 0 && eMin >= opts.EndUTCNS {
@@ -1551,6 +1559,7 @@ func (c *Client) RecomputePlanObjectMetrics(plan *QueryPlan) {
 	plan.DownloadChunks = 0
 	plan.EstimatedRawBytes = 0
 	plan.EstimatedCatalogBytes = 0
+	plan.EstimatedManifestBytes = 0
 	plan.EstimatedDownloadBytes = 0
 	plan.EstimatedUncompressedBytes = 0
 	plan.MissingCatalogCount = 0
@@ -1621,12 +1630,16 @@ func (c *Client) RecomputePlanObjectMetrics(plan *QueryPlan) {
 			plan.TotalJobItems++
 			if !pc.ManifestCached {
 				plan.MissingManifestCount++
-				plan.UnknownSizeManifestCount++
+				if ch.ManifestBytes != nil && *ch.ManifestBytes > 0 {
+					plan.EstimatedManifestBytes += *ch.ManifestBytes
+				} else {
+					plan.UnknownSizeManifestCount++
+				}
 				statPartial(pc.LocalManifestPath)
 			}
 		}
 	}
-	plan.EstimatedDownloadBytes = plan.EstimatedRawBytes + plan.EstimatedCatalogBytes
+	plan.EstimatedDownloadBytes = plan.EstimatedRawBytes + plan.EstimatedCatalogBytes + plan.EstimatedManifestBytes
 }
 
 // PlanAllObjectsCached returns true when every catalog, raw chunk, and external manifest referenced by plan is already verified locally.
@@ -1998,6 +2011,7 @@ func (c *Client) BuildPrefetchJobItems(plan *QueryPlan) []cache.JobItem {
 		selectedByID[lp.Manifest.PartitionID] = lp
 	}
 	seenCat := make(map[string]bool)
+	seenDest := make(map[string]bool)
 	for _, pc := range plan.PlannedChunks {
 		if !seenCat[pc.PartitionID] {
 			seenCat[pc.PartitionID] = true
@@ -2008,22 +2022,25 @@ func (c *Client) BuildPrefetchJobItems(plan *QueryPlan) []cache.JobItem {
 						shortHash = shortHash[:16]
 					}
 					catRel := filepath.Join("recorder", "snapshots", lp.Manifest.Market, lp.Manifest.PartitionID, shortHash, "catalog.sqlite")
-					priCat, secCat := c.urlsFor(catRef.URLPath)
-					items = append(items, cache.JobItem{
-						ItemID:      lp.Manifest.PartitionID + ":catalog",
-						DestRelPath: catRel,
-						SourceURL:   priCat,
-						FallbackURL: secCat,
-						SHA256:      catRef.SHA256,
-						SizeBytes:   catRef.Bytes,
-						Key: cache.CacheKey{
-							Source:         "recorder_snapshot_artifact",
-							Market:         lp.Manifest.Market,
-							Dataset:        "catalog.sqlite",
-							RevisionOrHash: catRef.SHA256,
-						},
-						Completed: isReceiptMatching(lp.CatalogPath, catRef.SHA256),
-					})
+					if !seenDest[catRel] {
+						seenDest[catRel] = true
+						priCat, secCat := c.urlsFor(catRef.URLPath)
+						items = append(items, cache.JobItem{
+							ItemID:      lp.Manifest.PartitionID + ":catalog",
+							DestRelPath: catRel,
+							SourceURL:   priCat,
+							FallbackURL: secCat,
+							SHA256:      catRef.SHA256,
+							SizeBytes:   catRef.Bytes,
+							Key: cache.CacheKey{
+								Source:         "recorder_snapshot_artifact",
+								Market:         lp.Manifest.Market,
+								Dataset:        "catalog.sqlite",
+								RevisionOrHash: catRef.SHA256,
+							},
+							Completed: isReceiptMatching(lp.CatalogPath, catRef.SHA256),
+						})
+					}
 				}
 			}
 		}
@@ -2041,39 +2058,45 @@ func (c *Client) BuildPrefetchJobItems(plan *QueryPlan) []cache.JobItem {
 		if ch.StoredSHA256 != nil {
 			rawSHA = *ch.StoredSHA256
 		}
-		items = append(items, cache.JobItem{
-			ItemID:      ch.ChunkID + ":raw",
-			DestRelPath: rawRel,
-			SourceURL:   priRaw,
-			FallbackURL: secRaw,
-			SHA256:      rawSHA,
-			SizeBytes:   rawBytes,
-			Key: cache.CacheKey{
-				Source:         "recorder_raw_chunk",
-				Market:         ch.Market,
-				Dataset:        ch.Stream,
-				RevisionOrHash: rawSHA,
-			},
-			Completed: pc.RawCached,
-		})
+		if !seenDest[rawRel] {
+			seenDest[rawRel] = true
+			items = append(items, cache.JobItem{
+				ItemID:      ch.ChunkID + ":raw",
+				DestRelPath: rawRel,
+				SourceURL:   priRaw,
+				FallbackURL: secRaw,
+				SHA256:      rawSHA,
+				SizeBytes:   rawBytes,
+				Key: cache.CacheKey{
+					Source:         "recorder_raw_chunk",
+					Market:         ch.Market,
+					Dataset:        ch.Stream,
+					RevisionOrHash: rawSHA,
+				},
+				Completed: pc.RawCached,
+			})
+		}
 		var manBytes int64
 		if ch.ManifestBytes != nil {
 			manBytes = *ch.ManifestBytes
 		}
-		items = append(items, cache.JobItem{
-			ItemID:      ch.ChunkID + ":manifest",
-			DestRelPath: manRel,
-			SourceURL:   priMan,
-			FallbackURL: secMan,
-			SizeBytes:   manBytes,
-			Key: cache.CacheKey{
-				Source:         "recorder_archive_manifest",
-				Market:         ch.Market,
-				Dataset:        ch.ChunkID,
-				RevisionOrHash: rawSHA,
-			},
-			Completed: pc.ManifestCached,
-		})
+		if !seenDest[manRel] {
+			seenDest[manRel] = true
+			items = append(items, cache.JobItem{
+				ItemID:      ch.ChunkID + ":manifest",
+				DestRelPath: manRel,
+				SourceURL:   priMan,
+				FallbackURL: secMan,
+				SizeBytes:   manBytes,
+				Key: cache.CacheKey{
+					Source:         "recorder_archive_manifest",
+					Market:         ch.Market,
+					Dataset:        ch.ChunkID,
+					RevisionOrHash: rawSHA,
+				},
+				Completed: pc.ManifestCached,
+			})
+		}
 	}
 	return items
 }
